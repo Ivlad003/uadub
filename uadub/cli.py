@@ -10,8 +10,9 @@ import sys
 import time
 from pathlib import Path
 
-from .config import (DEFAULT_LLM, DEFAULT_SEP_MODEL, FAST_SEP_MODEL, LANGS, OMNI_MODEL, ST_MODEL,
-                     ST_SPACE, ST_VOICES, STAGES, UKR_VOICES, WHISPER_ASR, Options, default_llm, find_st_voice)
+from .config import (CLOUD_DEFAULT_FEMALE, CLOUD_DEFAULT_MALE, CLOUD_LLM, CLOUD_TTS, CLOUD_VOICES, DEFAULT_LLM,
+                     DEFAULT_SEP_MODEL, FAST_SEP_MODEL, LANGS, OMNI_MODEL, ST_MODEL, ST_SPACE, ST_VOICES, STAGES,
+                     UKR_VOICES, WHISPER_ASR, Options, default_llm, find_cloud_voice, find_st_voice)
 
 HEAVY = {"separate", "asr", "translate", "tts"}  # each gets a fresh process → memory fully freed
 STAGE_TITLES = {
@@ -35,8 +36,32 @@ VOICE_HELP = (
     "omni:'female, young adult' — згенерувати голос за описом (OmniVoice); "
     "duo — два голоси OmniVoice, чоловічий/жіночий за висотою голосу мовця (для фільмів і дорам); "
     "duo:dmytro,tetiana — те саме швидкими готовими голосами. "
-    "Швидкі прості голоси (роботизовані): dmytro (за замовч.), oleksa, mykyta, tetiana, lada"
+    "Швидкі прості голоси (роботизовані): dmytro (за замовч.), oleksa, mykyta, tetiana, lada. "
+    "Хмарний голос через OpenRouter (не офлайн, платно, без локальних моделей; розуміє наголоси): "
+    "openrouter (Dmytro), openrouter:<ім'я> (див. --list-voices), duo:openrouter (чоловік/жінка), "
+    "openrouter:<модель>@<голос> — інша модель OpenRouter"
 )
+
+
+def cloud_parts(opt: Options, state: dict | None = None, redo: str | None = None) -> list[str]:
+    """What a run with these options sends to openrouter.ai, in the user's words; empty = nothing.
+    With the work folder's `state`, recognition and translation that are done and still current are
+    left out. The voice is always named: an edited line is voiced again."""
+    from .llm import is_openrouter_llm
+
+    done, stale = set(), state is None
+    for stage in STAGES:
+        stale = stale or redo == stage or state.get(stage) != opt.fingerprint(stage)
+        if not stale:
+            done.add(stage)
+    parts = []
+    if opt.asr_backend == "openrouter" and not opt.subs and "asr" not in done:
+        parts.append("звук відео (розпізнавання)")
+    if is_openrouter_llm(opt.llm) and "translate" not in done:
+        parts.append("текст відео (переклад)")
+    if opt.engine == "cloud" and opt.only not in TEXT_MODES:
+        parts.append("український текст (озвучення)")
+    return parts
 
 
 def _env_defaults() -> None:
@@ -201,10 +226,15 @@ def run_pipeline(opt: Options, *, redo: str | None = None, stop_after: str | Non
 
     if is_agent_llm(opt.llm):
         titles["translate"] = f"Перекладаю українською ({opt.llm.partition(':')[0]})"
+    elif opt.llm.startswith("openrouter:"):
+        titles["translate"] = "Перекладаю українською (OpenRouter, хмара)"
     elif opt.llm.startswith("ollama:"):
         titles["translate"] = "Перекладаю українською (локальна LLM, Ollama)"
-    titles["asr"] = (f"Читаю субтитри" if opt.subs
-                     else f"Розпізнаю {LANGS.get(opt.source_lang, (opt.source_lang,))[0]} мову")
+    titles["asr"] = ("Читаю субтитри" if opt.subs
+                     else f"Розпізнаю {LANGS.get(opt.source_lang, (opt.source_lang,))[0]} мову"
+                     + (" (OpenRouter, хмара)" if opt.asr_backend == "openrouter" else ""))
+    if opt.engine == "cloud":
+        titles["tts"] = "Озвучую українською (OpenRouter, хмара)"
     if opt.text_lang == "uk":
         titles["translate"] = "Готую український текст (субтитри вже українською)"
     if opt.only == "transcript":
@@ -337,7 +367,9 @@ def prefetch_plan(opt: Options, all_engines: bool) -> dict:
     from .llm import is_local_mlx
 
     plan: dict = {"hf_repos": [], "onnx_models": [], "ct2_models": [], "ollama_models": []}
-    if opt.asr_backend == "mlx":
+    if opt.asr_backend == "openrouter":
+        pass  # recognition runs in the cloud: nothing to download
+    elif opt.asr_backend == "mlx":
         plan["hf_repos"].append(opt.asr_model)
         if all_engines and WHISPER_ASR not in plan["hf_repos"]:
             plan["hf_repos"].append(WHISPER_ASR)  # other source languages (Korean, …)
@@ -353,6 +385,8 @@ def prefetch_plan(opt: Options, all_engines: bool) -> dict:
         plan["hf_repos"].append(opt.llm)
     elif opt.llm.startswith("ollama:"):
         plan["ollama_models"].append(opt.llm.partition(":")[2])
+    if opt.engine == "cloud" and not all_engines:
+        return plan  # the voice runs in the cloud too
     if all_engines or opt.engine == "omni":
         plan["hf_repos"].append(OMNI_MODEL)
     if all_engines or opt.engine == "st":
@@ -432,6 +466,11 @@ def print_voices() -> None:
     print("  опис: male/female · child, teenager, young adult, middle-aged, elderly · low/high pitch")
     print("\nШвидкі прості (роботизовані) — ukrainian-tts:")
     print("  " + ", ".join(UKR_VOICES) + " · duo:dmytro,tetiana")
+    print(f"\nХмарні через OpenRouter (не офлайн, платно; розуміють наголоси) — {CLOUD_TTS} (--voice openrouter:<ім'я>):")
+    for g in ("male", "female"):
+        print(f"  {label[g]}: " + ", ".join(n for n, x in CLOUD_VOICES.items() if x == g))
+    print(f"  за замовчуванням: openrouter = {CLOUD_DEFAULT_MALE}; duo:openrouter = {CLOUD_DEFAULT_MALE} + {CLOUD_DEFAULT_FEMALE}")
+    print("  інша модель OpenRouter: --voice \"openrouter:<модель>@<голос>\"")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -457,23 +496,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("input", nargs="?", help="відео або аудіо (мова оригіналу — --from, за замовч. англійська)")
     p.add_argument("-o", "--output", help="куди зберегти результат (за замовчуванням <назва>.uk.mp4)")
-    p.add_argument("--voice", default="dmytro", help=VOICE_HELP)
+    p.add_argument("--voice", default=None, help=VOICE_HELP)
     p.add_argument("--gender", choices=["male", "female"], help="рід мовця для граматики (зробив/зробила)")
     p.add_argument("--ref-text", help="текст, який звучить у зразку для clone:<файл> (інакше розпізнається)")
     p.add_argument("--llm", default=None, metavar="MODEL",
                    help=f"модель перекладу: на Apple Silicon локальна MLX ({DEFAULT_LLM}), на інших платформах Ollama "
                         "(gemma3:12b або gemma4:26b-a4b за обсягом відеопам'яті), ollama:<модель> або агент "
                         "claude[:модель], opencode[:провайдер/модель], codex[:модель], gemini[:модель] — через вашу "
-                        "підписку, не офлайн. За замовч. — змінна UADUB_LLM")
+                        "підписку, не офлайн; openrouter:<модель> — модель на OpenRouter за вашим ключем, не офлайн. "
+                        "За замовч. — змінна UADUB_LLM")
     p.add_argument("--from", dest="source_lang", default="en", metavar="LANG",
                    help="мова відео: en (за замовч.), ko — корейська, ja, zh, es, fr, de… (не en → Whisper)")
     p.add_argument("--subs", metavar="FILE", help="взяти готові субтитри .srt/.vtt замість розпізнавання мови")
     p.add_argument("--subs-lang", metavar="LANG",
                    help="мова цих субтитрів (за замовч. = --from); uk — субтитри вже українською, лише озвучити")
     p.add_argument("--asr", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--asr-backend", choices=["auto", "mlx", "onnx", "ctranslate"], default="auto",
+    p.add_argument("--asr-backend", choices=["auto", "mlx", "onnx", "ctranslate", "openrouter"], default="auto",
                    help="розпізнавання: auto (MLX на Apple Silicon, інакше onnx для англійської і ctranslate "
-                        "для інших мов), mlx, onnx (Parakeet v3 через onnx-asr), ctranslate (faster-whisper)")
+                        "для інших мов), mlx, onnx (Parakeet v3 через onnx-asr), ctranslate (faster-whisper), "
+                        "openrouter (у хмарі, не офлайн)")
+    p.add_argument("--cloud", action="store_true",
+                   help="усе в хмарі через OpenRouter, без локальних моделей: розпізнавання, переклад і голос "
+                        "(те саме, що --asr-backend openrouter --llm openrouter:… --voice openrouter --no-separate). "
+                        "Не офлайн і платно; потрібен ключ у змінній OPENROUTER_API_KEY або у файлі "
+                        "~/.config/uadub/openrouter.key")
     p.add_argument("--device", choices=["cuda", "mps", "cpu"], default=None, help=argparse.SUPPRESS)
     p.add_argument("--glossary", help="файл термінів: рядки «English = Українська»")
     p.add_argument("--no-separate", action="store_true",
@@ -517,6 +563,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "За замовч. — змінна UADUB_REVIEW_WITH")
     p.add_argument("--redo", choices=STAGES + ["review"],
                    help="примусово переробити етап і всі наступні (review — ще раз перевірити агентом)")
+    p.add_argument("--web", action="store_true",
+                   help="відкрити вебредактор готового перекладу в браузері: плеєр, тексти, наголоси, «Застосувати»")
+    p.add_argument("--rerun", metavar="WORKDIR", help=argparse.SUPPRESS)  # the web editor's «Застосувати»
     p.add_argument("--stop-after", choices=STAGES, help="зупинитися після етапу (напр. translate)")
     p.add_argument("--workdir", help="папка проміжних файлів (за замовч. <назва>.uadub поруч із відео)")
     p.add_argument("--stress-lookup", nargs="+", metavar="СЛОВО",
@@ -540,10 +589,34 @@ def main(argv: list[str] | None = None) -> None:
         text, ok = render(collect(lang=args.source_lang))
         print(text, flush=True)
         sys.exit(0 if ok else 1)
+    if args.rerun:
+        rerun(Path(args.rerun))
+        return
+    if args.web:
+        open_web(args.input, args.workdir)
+        return
 
-    voice = args.voice.strip()
+    if args.cloud:  # everything through OpenRouter; what the user set explicitly stays
+        args.llm = args.llm or f"openrouter:{CLOUD_LLM}"
+        args.asr_backend = "openrouter" if args.asr_backend == "auto" else args.asr_backend
+        args.no_separate = True
+    voice = (args.voice or ("openrouter" if args.cloud else "dmytro")).strip()
     if voice.lower() in UKR_VOICES:
         voice = voice.lower()
+    elif voice.lower() in ("openrouter", "duo:openrouter"):
+        voice = voice.lower()
+    elif voice.lower().startswith("openrouter:"):
+        spec = voice[11:].strip()
+        name = spec if "@" in spec else find_cloud_voice(spec)
+        if not name or name.startswith("@") or name.endswith("@"):
+            raise SystemExit(f"Невідомий хмарний голос «{spec}». Є: {', '.join(CLOUD_VOICES)} "
+                             "або openrouter:<модель>@<голос>")
+        voice = "openrouter:" + name
+    elif voice.lower().startswith("duo:openrouter:"):
+        pair = [find_cloud_voice(v) for v in voice[15:].split(",")]
+        if len(pair) != 2 or not all(pair):
+            raise SystemExit(f"duo:openrouter:<чоловічий>,<жіночий> — імена з: {', '.join(CLOUD_VOICES)}")
+        voice = "duo:openrouter:" + ",".join(pair)
     elif voice.lower() in ("st", "duo:st"):
         voice = voice.lower()
     elif voice.startswith("st:"):
@@ -636,10 +709,18 @@ def main(argv: list[str] | None = None) -> None:
         print("Увага: --emotion працює лише з голосами StyleTTS2 (st, st:<ім'я>, duo:st)"
               + ("; clone і так копіює інтонацію оригіналу." if opt.engine == "omni" else "."), flush=True)
         opt.emotion = 0.0
+    _run(opt, redo=args.redo, stop_after=args.stop_after, review=args.review, review_with=args.review_with,
+         text=args.text)
+
+
+def _run(opt: Options, *, redo: str | None = None, stop_after: str | None = None, review: bool = False,
+         review_with: str | None = None, text: bool = False) -> None:
+    """Run the pipeline for ready options: the offline switch, the split into parts, the stages."""
+    from . import audio as A
+    from .asr import is_cached
     from .llm import is_agent_llm, is_local_mlx
 
-    from .asr import is_cached
-
+    inp, out, voice = Path(opt.input), Path(opt.output), opt.voice
     needed = ([opt.llm] if is_local_mlx(opt.llm) else [])
     if opt.engine == "omni":
         needed.append(OMNI_MODEL)
@@ -649,29 +730,99 @@ def main(argv: list[str] | None = None) -> None:
         os.environ["HF_HUB_OFFLINE"] = "1"  # everything is local → never touch the network
 
     if is_agent_llm(opt.llm):
-        print(f"Увага: переклад через {opt.llm.partition(':')[0]} — текст відео надсилається в хмару "
-              "(розпізнавання й озвучення лишаються локальними).", flush=True)
+        print(f"Увага: переклад через {opt.llm.partition(':')[0]} — текст відео надсилається в хмару.", flush=True)
+    try:
+        state = json.loads((opt.work / "state.json").read_text())
+    except (OSError, ValueError):
+        state = None
+    cloud = cloud_parts(opt, state if isinstance(state, dict) else None, redo)
+    if cloud:
+        from . import openrouter
+
+        try:
+            openrouter.need_key()
+        except openrouter.OpenRouterError as e:
+            raise SystemExit(str(e)) from None
+        print("Увага: не офлайн. На openrouter.ai надсилаються: " + ", ".join(cloud)
+              + ". Запити платні, рахунок іде на ваш ключ.", flush=True)
     extra = f", інтонація оригіналу {opt.emotion:g}" if opt.emotion else ""
     if opt.domain:
         extra += ", фаховий переклад" + ("" if opt.domain == "auto" else f" ({opt.domain})")
     what = {"transcript": "лише транскрипція", "translation": "лише переклад", "audio": "лише аудіо"}.get(opt.only or "", "")
     print(f"uadub: {inp.name} → {out.name if opt.only not in TEXT_MODES else what}  "
           f"(голос: {voice}{extra}, LLM: {opt.llm}{', ' + what if what and opt.only == 'audio' else ''})\n", flush=True)
-    stop_after = args.stop_after or ("translate" if opt.only in TEXT_MODES else None)
+    stop_after = stop_after or ("translate" if opt.only in TEXT_MODES else None)
     from .parts import choose_part_minutes, load_or_make_plan, run_long
 
     minutes = choose_part_minutes(opt, A.duration(inp))
     if minutes:
-        if args.review:
+        if review:
             print("Порада: --review зупинятиметься перед озвученням кожної частини; "
                   "для довгого відео зручніше --review-with.", flush=True)
         plan = load_or_make_plan(opt.work, inp, minutes, opt.sample_rate)
-        run_long(opt, plan, redo=args.redo, stop_after=stop_after, review=args.review,
-                 review_with=args.review_with, text=args.text)
+        run_long(opt, plan, redo=redo, stop_after=stop_after, review=review, review_with=review_with, text=text)
         return
-    run_pipeline(opt, redo=args.redo, stop_after=stop_after, review=args.review, review_with=args.review_with,
-                 text=args.text)
+    run_pipeline(opt, redo=redo, stop_after=stop_after, review=review, review_with=review_with, text=text)
 
+
+def saved_options(work: Path) -> Options:
+    """The options of the last run in a work folder; the folder may have been moved since."""
+    path = Path(work) / "options.json"
+    if not path.exists():
+        raise SystemExit(f"У папці {work} немає options.json — це не робоча папка uadub. "
+                         f"Спершу запустіть переклад: uadub <відео>")
+    try:
+        opt = Options.load(path)
+    except (ValueError, TypeError):
+        raise SystemExit(f"Не вдалося прочитати {path}. Запустіть переклад ще раз: uadub <відео>") from None
+    opt.workdir = str(Path(work))
+    return opt
+
+
+def rerun(work: Path) -> None:
+    """Run the pipeline again with the options saved in a work folder (the web editor's «Застосувати»).
+
+    Stage fingerprints decide what is redone: after edits of review.md or stress.txt it is
+    tts → mix → mux of the edited parts. No review flags, so nothing waits for Enter."""
+    from . import audio as A
+
+    work = Path(work).expanduser().resolve()
+    opt = saved_options(work)
+    if not Path(opt.input).exists():
+        raise SystemExit(f"Файл не знайдено: {opt.input}")
+    A.require_ffmpeg()
+    _run(opt)
+
+
+def web_workdir(inp: str | None, workdir: str | None, cwd: Path | None = None) -> Path:
+    """The work folder `--web` opens: --workdir, a folder given in place of the video, <video>.uadub
+    next to the video, or the current folder when it is a work folder."""
+    if workdir:
+        return Path(workdir).expanduser().resolve()
+    if inp:
+        path = Path(inp).expanduser().resolve()
+        return path if path.is_dir() else path.with_name(f"{path.stem}.uadub")
+    cwd = Path(cwd or Path.cwd())
+    if (cwd / "options.json").exists():
+        return cwd.resolve()
+    raise SystemExit("Вкажіть відео або робочу папку: uadub <відео> --web")
+
+
+def open_web(inp: str | None, workdir: str | None) -> None:
+    work = web_workdir(inp, workdir)
+    opt = saved_options(work)
+    try:
+        from .web.app import serve
+    except ImportError:
+        raise SystemExit("Для вебредактора бракує двох невеликих пакетів (starlette, uvicorn). Встановіть їх так:\n"
+                         f'   uv pip install --python "{sys.executable}" "starlette>=0.40" "uvicorn>=0.30"') from None
+    from . import audio as A
+
+    A.require_ffmpeg()
+    if not Path(opt.input).exists():
+        print(f"Увага: файл {opt.input} не знайдено — редагувати тексти можна, відтворення і "
+              f"«Застосувати» не працюватимуть.", flush=True)
+    serve(work)
 
 if __name__ == "__main__":
     main()

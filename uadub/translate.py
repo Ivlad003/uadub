@@ -631,7 +631,7 @@ def translate_units(llm: LLM, units: list[dict], *, rate: float, gender: str | N
     if same:
         log(f"   • однакова вимова назв: виправлено {same} реплік")
     # StyleTTS2 follows every mark at no cost, so it also gets the function-word homographs (са́мий/сами́й)
-    stats = resolve_homographs(llm, units, broad=(engine == "st"), log=log) if stress == "auto" else {}
+    stats = resolve_homographs(llm, units, broad=engine in ("st", "cloud"), log=log) if stress == "auto" else {}
     return {"brief": brief, "gender": gender, "homographs": stats, "anglicism_fixes": fixed,
             "domain": field or None, "domain_mode": bool(domain)}
 
@@ -863,6 +863,9 @@ def resolve_homographs(llm: LLM, units: list[dict], *, broad: bool = False, log=
 
     try:
         finder = HomographFinder(broad=broad)
+    except ImportError:  # a light install (the cloud mode): the voice stresses the words itself
+        log("   • наголоси омографів пропущено: словник наголосів не встановлено")
+        return {}
     except Exception as e:  # stanza model missing etc. — stress is a nice-to-have
         log(f"   • наголоси омографів пропущено: {e}")
         return {}

@@ -96,6 +96,39 @@ UKR_VOICES = {
     "lada": "female",
 }
 
+# Opt-in cloud backends on openrouter.ai (ADR-040). Recognition and translation use the models the
+# local path runs; the voice is one that follows stress marks (combining acutes) and has a `speed`.
+CLOUD_LLM = "google/gemma-4-26b-a4b-it"  # the model the prompts were tuned on
+CLOUD_ASR = "nvidia/parakeet-tdt-0.6b-v3"  # English, as locally
+CLOUD_WHISPER = "openai/whisper-large-v3"  # every other source language
+CLOUD_TTS = "inworld/inworld-tts-2"
+CLOUD_VOICES = {  # the Ukrainian voices of CLOUD_TTS → gender (by the voice's name)
+    "Dmytro": "male", "Bohdan": "male", "Ostap": "male",
+    "Oksana": "female", "Olena": "female", "Kateryna": "female", "Polina": "female", "Solomiia": "female",
+}
+CLOUD_DEFAULT_MALE, CLOUD_DEFAULT_FEMALE = "Dmytro", "Oksana"
+
+
+def is_cloud_voice(voice: str) -> bool:
+    return voice in ("openrouter", "duo:openrouter") or voice.startswith(("openrouter:", "duo:openrouter:"))
+
+
+def find_cloud_voice(query: str) -> str | None:
+    """A voice of the default cloud model by its name, any letter case ("oksana" → "Oksana")."""
+    q = query.strip().lower()
+    return next((n for n in CLOUD_VOICES if n.lower() == q), None)
+
+
+def cloud_voice(spec: str | None) -> tuple[str, str]:
+    """«Oksana» → (CLOUD_TTS, "Oksana"); «elevenlabs/eleven-v3@george» → that model and its voice;
+    nothing → the default voice."""
+    spec = (spec or "").strip()
+    if "@" in spec:
+        model, _, voice = spec.partition("@")
+        return model.strip(), voice.strip()
+    return CLOUD_TTS, (find_cloud_voice(spec) or spec or CLOUD_DEFAULT_MALE)
+
+
 # Natural speaking rate of each engine in Ukrainian syllables per second.
 # Used to budget translation length before synthesis (calibrated on M1 Pro).
 SYLLABLE_RATE = {"ukr": 5.3, "omni": 6.2, "st": 4.8}
@@ -117,12 +150,12 @@ class Options:
     input: str
     output: str
     workdir: str
-    voice: str = "dmytro"  # ukr-tts voice | "clone" | "clone:<ref.wav>" | "omni:<instruct>"
+    voice: str = "dmytro"  # ukr-tts voice | "st[:name]" | "clone" | "clone:<ref.wav>" | "omni:<instruct>" | "openrouter[:voice]"
     gender: str | None = None  # speaker gender for Ukrainian grammar (male|female)
     ref_text: str | None = None  # transcript of a user-supplied clone reference
-    llm: str = DEFAULT_LLM  # mlx-lm repo id or "ollama:<model>"
+    llm: str = DEFAULT_LLM  # mlx-lm repo id, "ollama:<model>", an agent ("claude:…") or "openrouter:<model>"
     asr_model: str = DEFAULT_ASR
-    asr_backend: str = "mlx"  # resolved backend: mlx | onnx | ctranslate (never "auto" once saved)
+    asr_backend: str = "mlx"  # resolved backend: mlx | onnx | ctranslate | openrouter (never "auto" once saved)
     device: str | None = None  # force the PyTorch device (cuda | mps | cpu); None = auto
     separate: bool = True
     sep_model: str = DEFAULT_SEP_MODEL
@@ -164,8 +197,11 @@ class Options:
     # ---- derived -----------------------------------------------------------
     @property
     def engine(self) -> str:
-        """'ukr' preset voices, 'st' StyleTTS2 (correct stress), 'omni' OmniVoice (clone/design)."""
+        """'ukr' preset voices, 'st' StyleTTS2 (correct stress), 'omni' OmniVoice (clone/design),
+        'cloud' a voice on openrouter.ai (takes stress marks; not offline)."""
         v = self.voice
+        if is_cloud_voice(v):
+            return "cloud"
         if v == "st" or v.startswith("st:") or v == "duo:st" or v.startswith("duo:st:"):
             return "st"
         return "ukr" if (v in UKR_VOICES or v.startswith("duo:")) else "omni"
@@ -187,6 +223,8 @@ class Options:
             name = ST_DEFAULT_MALE if self.voice == "st" else self.voice[3:]
             g = ST_VOICES.get(name)
             return g if g in ("male", "female") else None
+        if self.voice == "openrouter" or self.voice.startswith("openrouter:"):
+            return CLOUD_VOICES.get(cloud_voice(self.voice[11:])[1])
         if self.voice.startswith("omni:"):
             desc = self.voice.lower()
             if "female" in desc:
@@ -222,7 +260,8 @@ class Options:
         if stage == "tts":
             from .stress import default_dict_paths, dict_fingerprint
 
-            fp["version"] = 9 if self.engine == "st" else 4  # one pace, lines fitted to the time really left (ADR-033)
+            # one pace, lines fitted to the time really left (ADR-033); the cloud voice counts its own versions
+            fp["version"] = {"st": 9, "cloud": 1}.get(self.engine, 4)
             if self.pace != 5.6:
                 fp["pace"] = self.pace  # only when changed, so existing runs keep their cache
             fp["stress_dict_hash"] = dict_fingerprint(default_dict_paths(self.stress_dict, self.work))

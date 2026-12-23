@@ -152,6 +152,16 @@ def to_mono_16k(in_wav: Path, out_wav: Path) -> None:
     _run(["ffmpeg", "-y", "-i", str(in_wav), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav)])
 
 
+def decode_bytes(data: bytes, sr: int) -> np.ndarray:
+    """An audio file held in memory (mp3, wav, flac, opus…) → mono float32 at `sr`, through ffmpeg."""
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-ac", "1", "-ar", str(sr), "pipe:1"],
+                          input=data, capture_output=True)
+    if proc.returncode != 0 or not proc.stdout:
+        tail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg не розібрав отриманий звук: {tail or 'порожній результат'}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
 # ---------------------------------------------------------------------------
 # numpy helpers
 # ---------------------------------------------------------------------------

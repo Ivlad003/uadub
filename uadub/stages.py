@@ -12,7 +12,7 @@ import numpy as np
 
 from . import audio as A
 from .config import CACHE_DIR, SYLLABLE_RATE, Options
-from .fit import MAX_RATE, MIN_RATE, PACE_TOL, SPILL, emotion_strength, line_start, pace_cap, place_clips, st_engine_speed, st_speed, target_duration
+from .fit import MAX_RATE, MIN_RATE, PACE_TOL, SPILL, ST_MIN_SPEED, emotion_strength, line_start, pace_cap, place_clips, st_engine_speed, st_speed, target_duration
 from .segments import assign_slots, build_units, slot
 from .srt import make_cues, write_srt
 
@@ -201,13 +201,36 @@ def stage_translate(opt: Options) -> None:
 
 
 # ---------------------------------------------------------------------------
+def _pitch_autocorr(y: np.ndarray, sr: int, fmin: float = 60.0, fmax: float = 400.0, frame: int = 2048,
+                    hop: int = 512) -> float | None:
+    """Median F0 (Hz) by autocorrelation, numpy only: the loud frames, and of them the clearly periodic ones."""
+    n = (len(y) - frame) // hop + 1
+    if n <= 0:
+        return None
+    frames = y[np.arange(frame)[None, :] + hop * np.arange(n)[:, None]].astype(np.float32)
+    rms = np.sqrt((frames ** 2).mean(axis=1))
+    loud = rms > rms.max() * 0.2
+    if not rms.max() or not loud.any():
+        return None
+    frames = (frames[loud] - frames[loud].mean(axis=1, keepdims=True)) * np.hanning(frame)
+    ac = np.fft.irfft(np.abs(np.fft.rfft(frames, n=2 * frame)) ** 2)[:, :frame]
+    lo, hi = int(sr / fmax), min(frame - 1, int(sr / fmin))
+    part = ac[:, lo:hi + 1] / np.maximum(ac[:, :1], 1e-12)
+    periodic = part.max(axis=1) > 0.3
+    if not periodic.any():
+        return None
+    return float(np.median(sr / (part.argmax(axis=1)[periodic] + lo)))
+
+
 def _median_pitch(y: np.ndarray, sr: int) -> float | None:
     """Median F0 of a voice clip (Hz) — a cheap way to tell e.g. a man from a woman."""
     if len(y) < int(0.3 * sr):
         return None
     try:
         import librosa
-
+    except ImportError:  # a light install (the cloud mode) has no librosa
+        return _pitch_autocorr(y, sr)
+    try:
         f0 = librosa.yin(y.astype(np.float32), fmin=60, fmax=400, sr=sr, frame_length=2048)
         rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0][: len(f0)]
         voiced = f0[: len(rms)][rms > rms.max() * 0.2]
@@ -299,6 +322,29 @@ def _st_fit(eng, text: str, voice: str, plain: str, slot_s: float, max_speed: fl
     return y
 
 
+CLOUD_PARALLEL = 4  # natural takes requested at a time
+
+
+def _cloud_fit(eng, text: str, voice: str, plain: str, slot_s: float, max_speed: float, pace: float,
+               spoken_s: float | None = None) -> np.ndarray:
+    """As `_st_fit`, for a cloud voice: the natural take, then one more at the model's own `speed`
+    when the line is off the pace or too long for its slot. A model without `speed` keeps its take
+    (the mix may still stretch a long overrun)."""
+    from .textnorm import syllables
+
+    y = A.trim_silence(eng.synth(text, voice, 1.0), eng.sr)
+    length = len(y) / eng.sr
+    if length <= 0 or eng.speed_range is None:
+        return y
+    lo, hi = eng.speed_range
+    cap = min(hi, ST_MAX_SPEED, max(max_speed, 1.0) + 0.1)
+    speed = round(st_speed(length, syllables(plain), slot_s, pace=pace, max_speed=cap,
+                           min_speed=min(1.0, max(lo, ST_MIN_SPEED)), spoken_s=spoken_s), 2)
+    if speed != 1.0:
+        y = eng.synth(text, voice, speed)
+    return y
+
+
 def _emotion_styles(eng, opt: Options, units: list[dict], voices: list[str]) -> list:
     """Per-line StyleTTS2 styles: the chosen voice + the intonation of the original line (--emotion).
 
@@ -376,6 +422,45 @@ def stage_tts(opt: Options) -> None:
             store(u, _st_fit(eng, say(u, fixer), voice, text, max(0.05, u["slot_end"] - start), opt.max_speed,
                              opt.pace, style, spoken_s=u["end"] - u["start"]), eng.sr)
             prev_dub_end, prev_orig_end = start + u["tts_len"], u["end"]
+    elif kind in ("cloud", "cloud_duo"):
+        # A voice on openrouter.ai (opt-in, ADR-040). The text is prepared as for StyleTTS2: our marks and,
+        # when the stress dictionary is installed, a stress on every word, written as acute accents.
+        from concurrent.futures import ThreadPoolExecutor
+
+        from .tts import CloudEngine, load_stressifier, prepare_st_text
+
+        specs = [v.partition("@") for v in arg.split(",")]
+        model, male, female = specs[0][0], specs[0][2], specs[-1][2]
+        eng = CloudEngine(model, cache=w / "tts-cache")
+        for v in {male, female}:
+            eng.check_voice(v)
+        fixer = StressFixer("off" if opt.stress == "off" else "dict", dict_paths, target="acute")
+        stressify = load_stressifier() if opt.stress != "off" else None
+        if opt.stress != "off" and stressify is None:
+            log("   • словник наголосів не встановлено: наголоси ставить сам голос, "
+                "ваші позначки «+» і слова зі stress.txt враховано")
+        todo = []
+        for u in units:
+            plain = speech_text(u)
+            if not _speakable(plain):
+                u["tts_len"] = 0.0
+                continue
+            voice = female if (kind == "cloud_duo" and u.get("gender") == "female") else male
+            todo.append((u, voice, plain, prepare_st_text(say(u, fixer), stressify)))
+        # the natural takes first, several at a time; the fitting below walks the lines in order,
+        # because the time a line has depends on how long the one before it came out
+        with ThreadPoolExecutor(max_workers=CLOUD_PARALLEL) as pool:
+            list(tqdm(pool.map(lambda t: eng.synth(t[3], t[1], 1.0), todo), total=len(todo),
+                      desc="   озвучення", unit="реп"))
+        prev_dub_end = prev_orig_end = None
+        for u, voice, plain, text in todo:
+            start = line_start(u, prev_dub_end, prev_orig_end)
+            store(u, _cloud_fit(eng, text, voice, plain, max(0.05, u["slot_end"] - start), opt.max_speed,
+                                opt.pace, spoken_s=u["end"] - u["start"]), eng.sr)
+            prev_dub_end, prev_orig_end = start + u["tts_len"], u["end"]
+        eng.prune()
+        log(f"   • OpenRouter ({model}): нових запитів {eng.requests} ({eng.chars} символів), "
+            f"готових записів із кешу {eng.hits}")
     elif kind in ("preset", "duo_preset"):
         male, female = (arg.split(",") + ["tetiana"])[:2] if kind == "duo_preset" else (arg, arg)
         eng = UkrTTSEngine(male, device=opt.device)

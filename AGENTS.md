@@ -26,7 +26,7 @@ the parts' audio is concatenated and muxed once over the original video.
 
 - Platforms: macOS on Apple Silicon (MLX ASR and LLM, PyTorch MPS for TTS); Linux and Windows with
   NVIDIA (ONNX Runtime / CTranslate2 ASR, Ollama LLM, PyTorch CUDA). Python 3.12, uv-managed venv.
-- Install (dev, Mac): `uv venv --python 3.12 && uv pip install -e ".[mac,cpu,dev]"`; users: `install.sh` / `install.ps1`.
+- Install (dev, Mac): `uv venv --python 3.12 && uv pip install -e ".[mac,cpu,web,dev]"`; users: `install.sh` / `install.ps1`.
 - No module outside `uadub/asr.py` and `uadub/llm.py` may import `mlx`, `parakeet_mlx`, `mlx_whisper`,
   `onnx_asr` or `faster_whisper`; every PyTorch engine takes its device from `uadub/device.py`.
 - Models: `uadub --prefetch --all` (~25 GB in `~/.cache/huggingface` and `~/.cache/uadub`).
@@ -44,15 +44,17 @@ the parts' audio is concatenated and muxed once over the original video.
 
 | File | What lives there |
 |---|---|
-| `uadub/cli.py` | argparse, stage orchestration (one `spawn` subprocess per stage), `state.json` cache, `--review` pause, final links, `--stress-lookup`, prefetch |
+| `uadub/cli.py` | argparse, stage orchestration (one `spawn` subprocess per stage), `state.json` cache, `--review` pause, final links, `--stress-lookup`, prefetch, `--web` / hidden `--rerun` (`_run`, `rerun`, `open_web`) |
 | `uadub/parts.py` | long videos: cut plan at pauses, per-part runs, shared brief, assembly (ADR-027) |
 | `uadub/config.py` | `Options` dataclass, model ids, voices, `fingerprint(stage)` |
 | `uadub/stages.py` | the seven stages; `_st_fit`, `_omni_duration`, `_clone_window`, `_emotion_styles` |
 | `uadub/translate.py` | all LLM prompts (`SYSTEM`, `BRIEF_SYSTEM`, `SHORTEN_SYSTEM`, `EXPAND_SYSTEM`, `VARY_SYSTEM`, `ANGLICISM_SYSTEM`, `STRESS_SYSTEM`), `_ask` / `_salvage_lines`, budgets, `unify_pronunciations`, `lost_facts` |
-| `uadub/llm.py` | `MLXLLM`, `OllamaLLM`, `AgentCLILLM` (claude/opencode/codex/gemini), `extract_json` |
-| `uadub/tts.py` | `St2Engine` (StyleTTS2 + `--emotion`), `OmniEngine`, `UkrTTSEngine`, `prepare_st_text`, `stressify_text` |
-| `uadub/stress.py` | dictionaries, `StressFixer`, `HomographFinder`, ARPAbet, `lookup()` |
-| `uadub/review.py` | `review.md` export/import, generated `AGENTS.md` text, `agent_command` (`harness:model`) |
+| `uadub/llm.py` | `MLXLLM`, `OllamaLLM`, `AgentCLILLM` (claude/opencode/codex/gemini), `OpenRouterLLM`, `extract_json` |
+| `uadub/openrouter.py` | the only place that talks to openrouter.ai (ADR-040): key lookup, `request` with retries, `chat`, `speech`, `transcribe`, `speech_model` |
+| `uadub/tts.py` | `St2Engine` (StyleTTS2 + `--emotion`), `OmniEngine`, `UkrTTSEngine`, `CloudEngine` (cloud voice, take cache), `prepare_st_text`, `stressify_text` |
+| `uadub/stress.py` | dictionaries, `StressFixer`, `HomographFinder`, ARPAbet, `variants()` / `lookup()`, `set_entry()` |
+| `uadub/review.py` | `review.md` export/import, `set_line` / `carry_marks` (one-line edits), generated `AGENTS.md` text, `agent_command` (`harness:model`) |
+| `uadub/web/` | the browser editor (ADR-039): `app.py` (Starlette routes, access check, `serve`), `project.py` (line records, `save_line`, `ensure_review`, `pending`), `media.py` (playable files, proxy), `jobs.py` (`JobRunner`, `LogBuffer`), `preview.py` (stress row), `static/` (the page: plain ES modules) |
 | `uadub/texts.py` | `--text` output files |
 | `uadub/audio.py` | ffmpeg/ffprobe: `extract_audio` (damaged-track salvage, ADR-025; sample-exact clips), `existing` / FLAC stems, `loudness`, `mux` (`clip` for part previews) |
 | `uadub/textnorm.py`, `segments.py`, `fit.py`, `srt.py`, `subs.py`, `term.py` | helpers |
@@ -67,7 +69,13 @@ the parts' audio is concatenated and muxed once over the original video.
 2. **Memory.** Only one heavy model may be resident. Keep model loading inside stage functions, which
    run in subprocesses, never at import time in `cli.py`.
 3. **Offline by default.** No network calls in the default path. Cloud and agent backends
-   (`--llm harness:model`, `--review-with`) are opt-in and must print a warning.
+   (`--llm harness:model`, `--review-with`, and the OpenRouter ones: `--cloud`, `--llm openrouter:…`,
+   `--asr-backend openrouter`, `--voice openrouter…`) are opt-in and must print a warning.
+   - Everything sent to openrouter.ai goes through `uadub/openrouter.py`. The key is never printed,
+     logged or written to a file, and requests carry nothing that names the user or the project.
+   - `auto` never picks a cloud backend.
+   - A cloud voice keeps every take in `<work>/tts-cache`: do not request a line whose model, voice,
+     speed and text did not change.
 4. **Languages.**
    - Console messages, `review.md` and the generated review `AGENTS.md`: Ukrainian.
    - Code, comments, prompts to LLMs, `spec.md` and `README.md`: English.
@@ -100,6 +108,21 @@ the parts' audio is concatenated and muxed once over the original video.
 
     Do not claim quality improvements without them.
 
+12. **Web editor** (`uadub/web/`, ADR-039).
+    - The server writes only `review.md`, `.review-export.json`, `stress.txt` (work folder or global)
+      and, on an export, `state.json`; never `units.json`. Everything else goes through the CLI child
+      (`--rerun`).
+    - The server process loads no TTS, ASR or LLM model. The stress dictionary with its Stanza tagger
+      (`web/preview.py`) is the one exception, as in the CLI's main process.
+    - It binds to `127.0.0.1` and every `/api` and `/media` route sits behind `check_access`. Serve
+      files by role, never by a path taken from the request.
+    - The page has no third-party code and no build step; it inserts texts as text (`util.h`), never
+      as HTML, and must run under the `default-src 'self'` policy (no inline scripts or style
+      attributes).
+    - Interface texts are Ukrainian; code and comments English (rule 4).
+    - Look paths such as `stress.DEFAULT_DICT` up at call time, so tests can point them at a temp
+      folder; a test must never write into the user's `~/.config/uadub`.
+
 ## Gotchas
 
 - `ukrainian-word-stress` treats capitalised words as proper nouns; use `stressify_text`, not the raw stressifier.
@@ -111,6 +134,15 @@ the parts' audio is concatenated and muxed once over the original video.
 - Logs contain carriage returns: use `LC_ALL=C tr '\r' '\n' < log | grep -a …`.
 - Stage subprocesses import the code afresh: do not edit `uadub/` while a real run is in progress,
   or later stages run a different version than earlier ones.
+- The cloud mode must run in a light environment (`uv pip install --no-deps -e .` plus
+  `requirements-cloud.txt`): its code path may not import `torch`, `librosa` or the stress dictionary
+  without a fallback. Tests never call the network: replace `openrouter.request` (or `speech`,
+  `chat`, `speech_model`) with a fake.
+- Web editor without models: `python tests/make_web_fixture.py DIR [--parts N] [--hevc] --serve` makes a
+  synthetic work folder (test-pattern video, beeps) and opens the editor with a stub pipeline. A hidden
+  browser tab does not load media at all: check playback in a visible tab or in headless Chrome.
+- The page's policy forbids `eval`, so Playwright's `wait_for_function` with a string fails: poll with
+  `page.evaluate` instead.
 - Long-video check (~45 min): concatenate `examples/ab/clip.mp4` eight times with the ffmpeg concat
   demuxer and run it with `--part-minutes 5`; compare the output duration with the input (±0.05 s).
 
@@ -121,4 +153,9 @@ the parts' audio is concatenated and muxed once over the original video.
 - READMEs and `spec.md` are updated.
 - For pipeline changes: one real run on `examples/ab/clip.mp4`, with metrics reported.
 - For backend or packaging changes (asr.py, device.py, llm.py defaults, pyproject.toml, install scripts): tests/linux_cpu_check.sh passes (needs ~5 GB free in the Docker VM).
+- For cloud mode changes (`openrouter.py`, the `openrouter` backends, `CloudEngine`): one real `uadub --cloud` run on a
+  short clip in the light environment (it costs a few cents of the user's key: ask first), with the pace numbers, and
+  a second run or an apply that shows the cached takes are reused.
 - For part-mode changes (`parts.py`, clip handling, assembly): the long-video check above.
+- For web editor changes (`uadub/web/`, `review.set_line`, `--rerun`): the fixture folder in a browser, single and
+  with `--parts 3`: play original and dub, edit a line, fix a stress, apply, cancel. Report what was not checked.

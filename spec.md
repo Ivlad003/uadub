@@ -67,12 +67,14 @@ subtitles are embedded. By default everything runs offline on the user's MacBook
 | FR-19 | Translation through an agent CLI (Claude, opencode, Codex, Gemini) as an option (`--llm harness:model`) | ✅ |
 | FR-20 | Documentation: English README (primary) plus Ukrainian README | ✅ |
 | FR-21 | Long videos (4–7 h): automatic parts cut at pauses, one shared brief, previews, one result | ✅ |
+| FR-22 | Local web editor (`--web`): player with original and dub, per-line text and stress editing, apply from the page | ✅ first milestone (M1a, ADR-039); audition of one line, source editing and the configurator are planned |
+| FR-23 | Cloud mode without local models (`--cloud`): recognition, translation and voice through OpenRouter with the user's key; opt-in, with a warning and the cost | ✅ (ADR-040) |
 
 ### 2.2 Non-functional requirements
 
 | ID | Requirement |
 |---|---|
-| NFR-1 | Runs offline after a one-time `uadub --prefetch --all` (cloud LLM and agent options are opt-in exceptions) |
+| NFR-1 | Runs offline after a one-time `uadub --prefetch --all` (cloud LLM and agent options and the cloud mode of ADR-040 are opt-in exceptions) |
 | NFR-2 | Fits in 32 GB unified memory: only one heavy model is resident at a time; long videos are processed in parts, so RAM does not grow with the length (ADR-027) |
 | NFR-3 | Re-running a command is cheap: finished stages are cached and only affected stages are redone |
 | NFR-4 | Quality is measurable: round-trip ASR intelligibility (CER/WER), speaking pace, pitch range |
@@ -119,13 +121,15 @@ Stages: `extract → separate → asr → translate → tts → mix → mux`.
 | `config.py` | `Options` dataclass, models, voices, per-stage fingerprints |
 | `stages.py` | Implementation of all seven stages, clip fitting, clone windows, `--emotion` styles |
 | `translate.py` | Prompts (brief, translate, shorten, anglicisms, homographs), JSON salvage, syllable budgets |
-| `llm.py` | LLM backends: MLX (Mac default), Ollama (default elsewhere), agent CLIs |
-| `asr.py` | ASR seam: adapters `mlx`, `onnx`, `ctranslate`; `choose_asr_backend` (ADR-038) |
+| `llm.py` | LLM backends: MLX (Mac default), Ollama (default elsewhere), agent CLIs, `OpenRouterLLM` (opt-in, ADR-040) |
+| `asr.py` | ASR seam: adapters `mlx`, `onnx`, `ctranslate`; `choose_asr_backend` (ADR-038); the opt-in `openrouter` adapter with `chunk_plan`, `openrouter_words`, `close_word_ends` (ADR-040) |
+| `openrouter.py` | OpenRouter client for the opt-in cloud backends: key lookup, `request` with retries, `chat`, `speech`, `transcribe`, `speech_model` (ADR-040) |
 | `device.py` | One device choice (`--device`, `UADUB_DEVICE`; cuda → mps → cpu) |
 | `doctor.py` | `uadub --doctor` |
-| `tts.py` | `St2Engine`, `OmniEngine`, `UkrTTSEngine`; stress-text preparation |
+| `tts.py` | `St2Engine`, `OmniEngine`, `UkrTTSEngine`, `CloudEngine` with its take cache (ADR-040); stress-text preparation |
 | `stress.py` | Stress dictionaries, homograph finder, ARPAbet, `--stress-lookup` |
-| `review.py` | `review.md` / `AGENTS.md` export and import, agent launcher (`harness:model`) |
+| `review.py` | `review.md` / `AGENTS.md` export and import, agent launcher (`harness:model`); `set_line`, `carry_marks` for single-line edits |
+| `web/` | The browser editor (ADR-039): `app.py` server and access check, `project.py` line records and saving, `media.py` playable files and the proxy, `jobs.py` the background job, `preview.py` the stress row, `static/` the page |
 | `textnorm.py` | Syllables, numbers → words, pronunciations, Latin → Cyrillic |
 | `segments.py`, `fit.py`, `srt.py`, `subs.py` | Units and slots, placement, subtitles, subtitle input |
 | `texts.py` | `--text` output files |
@@ -137,12 +141,15 @@ Stages: `extract → separate → asr → translate → tts → mix → mux`.
 
 - intermediates: `audio.wav`, `vocals.wav`, `background.wav`, `transcript.json`, `units.json`, `brief.json`, `tts/`, `mix.wav`;
 - `state.json` (stage fingerprints) and `options.json`;
-- review files: `review.md`, `.review-export.json`, `AGENTS.md`, `stress.txt`, `<src>.srt`, `uk.srt`.
+- review files: `review.md`, `.review-export.json`, `AGENTS.md`, `stress.txt`, `<src>.srt`, `uk.srt`;
+- `web/proxy.mp4` (or `proxy.m4a`): the copy the web editor plays when a browser cannot play the input;
+- `tts-cache/`: the takes of a cloud voice, one file per (model, voice, speed, text), so unchanged lines are not requested again (ADR-040).
 
 User-wide files:
 
 - `~/.config/uadub/stress.txt` — stress dictionary for all videos;
-- `~/.config/uadub/pronounce.txt` — how names are read.
+- `~/.config/uadub/pronounce.txt` — how names are read;
+- `~/.config/uadub/openrouter.key` — the OpenRouter key for the cloud mode, when it is not in `OPENROUTER_API_KEY`.
 
 ---
 
@@ -749,6 +756,156 @@ Format: Context → Decision → Consequences. Status is *Accepted* unless noted
   (backend choice, VRAM choice, command building) are unit-tested; backend behaviour is verified
   by the runs above. AMD cards and Intel Macs remain unsupported.
 
+### ADR-039: The web editor is a window onto the review files
+- **Context:** The review loop works through a text editor or an agent (ADR-014, ADR-015). Checking
+  a dub needs ears and eyes at the same moment: hear the line, see its text, fix the stress, hear it
+  again. The user asked for a local web interface: a player, the track in short pieces, editing of
+  the transcript, the translation and the stress, and playing and editing it in parts. Design:
+  `docs/superpowers/specs/2026-12-23-web-editor-design.md`.
+- **Decision:**
+  - `uadub <video> --web` serves one work folder on `127.0.0.1`. The editor adds no second source of
+    truth: an edit is written into `review.md` (`review.set_line`, one block replaced, every other
+    byte kept) and into `stress.txt`, the files `--review` already uses. `units.json` is only read.
+    The CLI stays the engine: «Застосувати» is the child process `python -m uadub.cli --rerun
+    <workdir>` (hidden flag: the saved `options.json`, no review flags, so no pause), and the stage
+    fingerprints decide what is redone, as after a hand edit.
+  - A save also updates the line's entry in `.review-export.json`. `import_review` drops a `TTS:`
+    that was left unchanged under a rewritten `UK:`; the editor sets both fields on purpose, so the
+    import must take them as they are. When the translation changes under a `TTS:` that was the
+    translation with stress marks, the marks of the words that stay are carried
+    (`review.carry_marks`); a `TTS:` that was a respelling is kept and the user is told to check it.
+  - Every save carries the texts it started from. If `review.md` holds something else (a hand edit,
+    an agent), nothing is written and the page shows both versions (HTTP 409).
+  - Opening the editor on a run that never paused for review exports `review.md` and `stress.txt`.
+    Both are part of the tts fingerprint, so the export alone would re-voice everything. A dub that
+    was current before the export keeps a current fingerprint (`web.project.ensure_review`): the
+    export writes the texts of `units.json`, and importing them back changes nothing that is voiced.
+  - Stress row: for StyleTTS2 the server holds one `Stressifier` (dictionary and Stanza tagger, the
+    same the export in the CLI's main process loads) and shows every word as it will be read; for
+    the other voices, and without the dictionary, it shows the user's marks and dictionary words
+    (`StressFixer`, no model). `stress.variants` gives the dictionary's readings as data (the text
+    of `--stress-lookup` is rendered from it). A fix goes to the line (`+` in `TTS:`), to the video
+    (`<work>/stress.txt`; in a long video to the parts that say the word, because an entry re-voices
+    a part) or to all videos (`~/.config/uadub/stress.txt`).
+  - Media: the input is played as it is when browsers can play it (H.264 8-bit, VP9 or AV1 in
+    MP4/WebM with AAC, MP3 or Opus; plain audio formats); otherwise a 480p H.264 proxy with a
+    keyframe every second is made once in `<work>/web/`. The dub is the part's `mix.wav`, or
+    `dub.flac` for a finished part of a long video, played by a second audio element that follows
+    the video's clock (a jump for gaps above 150 ms, otherwise up to 8 % faster or slower).
+  - One job at a time (the apply run or the proxy), a child in its own process group
+    (`start_new_session`; `CREATE_NEW_PROCESS_GROUP` and `taskkill /T` on Windows), so a cancel also
+    ends the stage subprocesses. Its output is kept as numbered lines and polled by the page;
+    carriage-return progress replaces itself.
+  - Access: bound to `127.0.0.1`; a random key in the printed address sets an `HttpOnly`,
+    `SameSite=Strict` cookie that every `/api` and `/media` request needs; requests with a foreign
+    `Host` are refused (DNS rebinding); files are served by role, never by a path from the request;
+    the page inserts texts as text and runs under `default-src 'self'`.
+  - Server: Starlette and uvicorn, in the optional extra `web` (FastAPI would add pydantic for
+    nothing). The page is plain ES modules with no third-party code and no build step, shipped in
+    the package.
+- **Rejected:** a database or a project file of the editor's own (two sources of truth, and agents
+  and the terminal would not see the edits); writing `units.json` from the server (the pipeline
+  rewrites it; a race); running stages inside the server process (the one-heavy-model rule, ADR-002);
+  a desktop shell (Electron, Tauri) for a tool that already has a terminal.
+- **Measured:** no model runs in this milestone, so there are no CER or pace numbers. Verified on a
+  synthetic work folder (`tests/make_web_fixture.py`: a test-pattern video, beeps for speech, a stub
+  in place of the pipeline) in headless Chrome 159: after the switch to the dub the two clocks
+  stayed within 6 ms of each other over 5 s; a line played alone stopped within 20 ms of its end;
+  the 480p proxy of a 50-second HEVC/Matroska input took 4 s. `--rerun` on that folder skipped all
+  seven stages when nothing was edited and, after an edit, imported it and started the tts stage
+  (which stopped there: the test machine had no PyTorch and no models).
+  Not verified: a real apply run with models, the stress row and the dictionary variants with the
+  dictionary installed, Safari and Firefox, Windows.
+- **Consequences:** Hand edits, agents and the browser work on the same files in any order. An apply
+  re-voices every line of an edited part (the tts stage has no per-line cache yet); after a failed
+  or cancelled apply the "edited" marks are gone because the texts were already imported, and only
+  the header says that changes are not applied. Next milestones: a resident voice process to hear
+  one edited line (M1b), per-clip keys so that only changed lines are voiced (M2), source editing
+  with re-translation of selected lines (M3), the configurator (M4), the production player (M5).
+
+### ADR-040: Cloud mode on OpenRouter — opt-in backends for recognition, translation and voice
+- **Context:** The local install is about 25 GB of models plus PyTorch. The user asked whether uadub
+  can work without it, through OpenRouter, and whether «Застосувати» in the web editor (ADR-039)
+  can then run on a machine with no models. A probe on 2026-12-23 measured the service before any
+  code was written (numbers under Evidence).
+- **Decision:**
+  1. **One client.** `openrouter.py` uses only the standard library: chat, speech and
+     transcription calls, retries with a growing pause on busy and rate-limit answers, error texts
+     in Ukrainian. The key comes from `OPENROUTER_API_KEY` or `~/.config/uadub/openrouter.key`
+     (looked up at call time), and is never printed, logged or written. Requests carry no header
+     that names the user or the project.
+  2. **Three backends behind the existing seams,** each opt-in by itself:
+     `--asr-backend openrouter` (`asr.py`), `--llm openrouter:<model>` (`OpenRouterLLM` in
+     `llm.py`), and the voices `openrouter[:name]`, `duo:openrouter[:male,female]`,
+     `openrouter:<model>@<voice>` (`CloudEngine` in `tts.py`, engine `"cloud"`).
+  3. **`--cloud` is a preset, not a mode.** It fills the three options the user did not set and
+     implies `--no-separate`. There is no new `Options` field, so saved options, `--rerun` and the
+     editor work unchanged.
+  4. **Recognition.** The 16 kHz mono track goes as FLAC in pieces of at most 240 s, cut in the
+     quietest 0.3 s of a piece's last 20 s, four requests at a time; word times are shifted by the
+     piece's start. Parakeet in the cloud reports a word's end as the start of its last token (46 of
+     94 words had no length), so when more than 20 % of the words are zero-length a word ends where
+     the next one starts, at most 0.6 s later; `snap_to_speech` then tightens every line as for
+     the other backends. Whisper answers pass the same silence and sign-off filter as local Whisper.
+  5. **Voice.** The text is prepared by the same function as for StyleTTS2 (`prepare_st_text`), so
+     the editor's stress row shows what is sent: the user's marks and dictionary words as acute
+     accents, and a mark on every word when the stress dictionary is installed. That function also
+     simplifies punctuation for StyleTTS2 (a spaced dash becomes a colon, quotes are dropped); the
+     cloud voice gets the same simplified text. Natural takes
+     are requested four at a time; the fit then walks the lines in order (ADR-028, ADR-033) and asks
+     for a second take at the model's own `speed`, whose range comes from the public catalogue and
+     is capped as for StyleTTS2. A model without `speed` keeps its take.
+  6. **Per-line cache.** Every take is kept as `<work>/tts-cache/<sha1(model, voice, speed,
+     text)>.flac` and the folder is pruned to what the last run used. A rerun or an apply asks the
+     cloud only for the lines that changed: the first half of M2 from ADR-039, for this voice only.
+  7. **Warning and cost.** `_run` checks the key before any stage and prints what this run sends
+     (recognition and translation that are already done are not named); each stage prints its
+     requests and the cost OpenRouter reported.
+  8. **Stress wording.** Where the code asks "does this voice take a mark for every word" the
+     cloud engine is treated like `st` (homograph step, stress row of the editor, text export,
+     review texts); without the dictionary the review file uses the plain `+` wording of `ukr`.
+  9. **Light install.** `requirements-cloud.txt` with `uv pip install --no-deps -e .` gives a
+     107 MB environment without PyTorch. Speaker pitch (ADR-005) falls back to a numpy
+     autocorrelation when librosa is missing, so gender and `duo:openrouter` work there.
+- **Alternatives:**
+  - *An OpenAI-compatible SDK as a dependency:* not needed for three JSON calls.
+  - *ElevenLabs v3 as the default voice:* it followed stress marks 8 of 8, but ignored `speed`
+    (1.03× shorter at 1.2) and costs four times as much; available as `openrouter:<model>@<voice>`.
+  - *Heavy packages moved out of the base dependencies into an extra:* the clean packaging answer,
+    deferred because it changes every install path and needs the Linux container check.
+  - *Guessing the speed before the first take, to halve the voice cost:* deferred; it would make
+    the pace less exact. Measured: 1.6–1.7 requests per line.
+- **Evidence** (2026-12-23, an environment without PyTorch and without models):
+  - Probe. Parakeet on 32.9 s of English: CER 0.000 / WER 0.000 against the script, 1.5 s.
+    Translation through `translate_units`: 8 lines in, 8 out, 3 calls, 14 s. Seven speech models
+    read a Ukrainian passage with round-trip CER 0.000, plain and with an acute on every word.
+    Stress (8 two-syllable words, the mark on either vowel, 3 takes each; "follows" = every take
+    apart and at least 8 dB between the two placings): ElevenLabs v3 8/8, Inworld TTS-2 6/8 (8/8 in
+    the right direction), MiniMax 3/8, ElevenLabs Multilingual v2 2/8, Fish 2/8, Gemini 1/8.
+    Speed 1.2: Inworld 1.19× shorter, ElevenLabs v3 1.03×.
+  - `uadub --cloud` on the `tests/make_sample.sh` clip (53.8 s): 34 s, 1 + 4 + 17 requests, about
+    $0.027 (voice 92 %). Pace: median 5.7 syl/s, p10–p90 5.5–7.1, no drawn-out or rushed line,
+    none stretched in the mix, 2 of 10 past their slot. The voiced lines re-transcribed with
+    `openai/whisper-large-v3` on OpenRouter: CER 0.017 / WER 0.061 (voice only, and another
+    recogniser than `tests/roundtrip.py`, so not comparable with the rows of section 6).
+  - Recognition of 5.4 minutes (six copies of the clip): 2 requests, 5.2 s, $0.0054, 852 words in
+    order, the six copies word for word equal, also across the cut at 228.85 s.
+  - Editor (headless Chrome): one line edited and one stress set, then apply: 7 s, 3 new requests,
+    13 takes from the cache, only those two clips changed, the new dub played in the page.
+  - `duo:openrouter` on a man/woman clip: gender 6 of 6 by the numpy pitch, the woman's lines in
+    the female voice (184–238 Hz against 97–140 Hz), feminine grammar in her translation.
+  - Part mode: a 161.5 s video with `--part-minutes 1`: 2 parts, output and input durations equal
+    within 0.0003 s.
+  - Not verified: anything by ear (stress, naturalness); the cloud voice with a mark on every word
+    (the stress dictionary was not installed); cloud recognition of languages other than English
+    and Ukrainian; `tests/roundtrip.py` (needs local Parakeet); `tests/linux_cpu_check.sh` (Docker
+    was not running; `pyproject.toml` is unchanged by this ADR); Windows.
+- **Consequences:** uadub has a path where nothing is local, so NFR-1 holds for the default only.
+  A run costs money: about $2 per hour of video with the default models. Exact stress stays with
+  StyleTTS2. The cloud voice depends on a third party whose models, voices and prices can change;
+  the defaults are constants in `config.py` and the model's voices, formats and speed range are
+  read from the catalogue at run time. The second take per line costs about 1.6× the characters.
+
 ---
 
 ## 5. Rejected or deferred alternatives
@@ -778,7 +935,8 @@ Format: Context → Decision → Consequences. Status is *Accepted* unless noted
 | StyleTTS2 voice scan | 30/31 voices CER 0.000 on a test sentence |
 | Korean `duo` / `duo:st --emotion` | CER 0.023 / 0.011; pitch gender 16/16 |
 | `--emotion` pitch range | 4.6 → 6.7 semitones (original 6.9) |
-| Unit tests | 141 passing (`tests/test_logic.py`) |
+| Cloud mode (`--cloud`, ADR-040), sample clip | pace median 5.7 syl/s, 0 drawn-out lines; voiced lines re-transcribed in the cloud: CER 0.017 / WER 0.061; 34 s and about $0.027 for 54 s of video |
+| Unit tests | 164 in `tests/test_logic.py`; last run (2026-12-23, an environment without PyTorch): 161 passed, the 3 that import torch failed on the import |
 
 Tools: `tests/roundtrip.py` (intelligibility), `tests/pace.py` (syl/s), and sample generators for EN/KO.
 
@@ -788,12 +946,14 @@ Tools: `tests/roundtrip.py` (intelligibility), `tests/pace.py` (syl/s), and samp
 
 | Option | Meaning |
 |---|---|
-| `--voice` | `st`, `st:<name>`, `duo:st[:m,f]`, `clone`, `clone:file`, `omni:<desc>`, `duo`, presets, `duo:a,b` |
+| `--voice` | `st`, `st:<name>`, `duo:st[:m,f]`, `clone`, `clone:file`, `omni:<desc>`, `duo`, presets, `duo:a,b`; cloud (ADR-040): `openrouter[:name]`, `duo:openrouter[:m,f]`, `openrouter:<model>@<voice>` |
 | `--emotion [K]` | StyleTTS2 takes the original intonation (0–1, default 0.6; fades on short lines) |
 | `--pace X` | one pace for the whole dub, syllables per second (5.6, ADR-033) |
 | `--from LANG`, `--subs FILE`, `--subs-lang LANG` | source language / existing subtitles |
-| `--llm M` | MLX model, `ollama:<m>`, or `claude|opencode|codex|gemini[:model]` (env `UADUB_LLM`) |
+| `--llm M` | MLX model, `ollama:<m>`, `claude|opencode|codex|gemini[:model]`, or `openrouter:<model>` (env `UADUB_LLM`) |
+| `--cloud` | preset for the three OpenRouter backends plus `--no-separate`; needs `OPENROUTER_API_KEY` or `~/.config/uadub/openrouter.key` (ADR-040) |
 | `--review`, `--review-with H[:M]`, `--redo review` | human pause / agent review (env `UADUB_REVIEW_WITH`) |
+| `--web` | browser editor of a translated work folder: player, texts, stress, apply (ADR-039; env `UADUB_WEB_PORT`) |
 | `--text` | `.txt` transcript, translation, stressed text, bilingual |
 | `--only transcript\|translation\|audio` | only the proofread original, only the translation (text) or only the dub as `.m4a` (ADR-037) |
 | `--stress auto|dict|off`, `--stress-dict F`, `--stress-lookup W…` | stress control and dictionary lookup |
@@ -802,7 +962,7 @@ Tools: `tests/roundtrip.py` (intelligibility), `tests/pace.py` (syl/s), and samp
 | `--part-minutes N`, `--keep-parts` | long videos in parts (ADR-027) |
 | `--no-separate`, `--fast`, `--duck DB`, `--max-speed X`, `--steps N` | audio and pacing |
 | `--drop-original`, `-o`, `--workdir`, `--redo STAGE`, `--stop-after STAGE` | output and pipeline control |
-| `--asr-backend auto\|mlx\|onnx\|ctranslate` | speech recognition backend; auto: MLX on Apple Silicon, otherwise onnx (English) or ctranslate (ADR-038) |
+| `--asr-backend auto\|mlx\|onnx\|ctranslate\|openrouter` | speech recognition backend; auto: MLX on Apple Silicon, otherwise onnx (English) or ctranslate (ADR-038); `openrouter` is the cloud one and is never picked by auto (ADR-040) |
 | `--doctor` | print the machine, backends and what is missing |
 | `--prefetch [--all]`, `--list-voices` | setup |
 
@@ -815,3 +975,12 @@ Tools: `tests/roundtrip.py` (intelligibility), `tests/pace.py` (syl/s), and samp
 - Decimal numbers in versions ("3.6" → «три шість») could be spoken as «три крапка шість».
 - An agent may edit read-only `НАГОЛОСИ:` lines; this is harmless (ignored) but could be warned about.
 - Possible: speaker diarization for more than two voices, and Higgs TTS emotion control.
+- Web editor (ADR-039): run a real apply with models and check the stress row with the dictionary
+  installed; then M1b (hear one edited line), M2 (voice only changed lines), M3 (edit the source and
+  re-translate selected lines), M4 (configurator), M5 (production player). The install scripts do
+  not add the `web` extra yet.
+- Cloud mode (ADR-040): listen to the cloud voice with a stress mark on every word and decide
+  whether that stays the default; check cloud recognition on Korean and Japanese; a light install
+  from the install scripts (today it is `requirements-cloud.txt` by hand); the take cache for the
+  local voices as well; a text preparation of its own for the cloud voice, which keeps dashes and
+  quotes.

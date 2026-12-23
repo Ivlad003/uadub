@@ -108,6 +108,7 @@ def _stressed_text(work: Path, units: list[dict]) -> str | None:
     if preview is None:
         return None
     head = ("# Текст для озвучення з наголосами (так їх поставив StyleTTS2)\n\n" if engine == "st" else
+            "# Текст для озвучення з наголосами (так його отримає хмарний голос)\n\n" if engine == "cloud" else
             "# Текст для озвучення з наголосами за словником (голос OmniVoice/ukrainian-tts може читати інакше)\n\n")
     marked = [dict(u, uk=preview(u)) for u in units if str(u.get("uk") or "").strip()]
     return head + render(marked, "uk")

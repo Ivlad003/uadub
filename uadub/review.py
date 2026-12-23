@@ -35,7 +35,9 @@ LOCAL_STRESS = "stress.txt"
 # Texts. Stress handling differs by engine:
 #   st   (StyleTTS2)  — «+» is a real stress mark, safe and precise → encourage fixing stress;
 #   omni (OmniVoice)  — «+» turns the word into English phonemes (accent) → last resort only;
-#   ukr  (ukrainian-tts) — «+» works natively.
+#   ukr  (ukrainian-tts) — «+» works natively;
+#   cloud (a voice on openrouter.ai) — as st when the stress dictionary is installed (there is a
+#         НАГОЛОСИ row to check), as ukr without it (see `_engine`).
 # ---------------------------------------------------------------------------
 _STRESS_HELP = {
     "st": ("- `НАГОЛОСИ:` (лише для читання) — як синтезатор прочитає рядок; `+` стоїть перед наголошеною\n"
@@ -48,6 +50,9 @@ _STRESS_HELP = {
              "  слово англійськими фонемами, тобто з легким акцентом. Лише для слів, які ви почули неправильно.\n"
              "  Для точних наголосів скористайтеся голосом `--voice st`."),
 }
+
+
+_STRESS_HELP["cloud"] = _STRESS_HELP["st"]
 
 
 def review_domain(work: Path) -> str | None:
@@ -235,8 +240,12 @@ def agent_task(engine: str, src_srt: str = "en.srt", domain: str | None = None) 
 """
 
 
+_AGENT_STRESS["cloud"] = _AGENT_STRESS["st"].replace("синтезатор StyleTTS2", "цей синтезатор")
+
+
 def agent_prompt(engine: str, domain: str | None = None) -> str:
     stress = {"st": "та наголоси (рядки НАГОЛОСИ:, правки через TTS: і stress.txt)",
+              "cloud": "та наголоси (рядки НАГОЛОСИ:, правки через TTS: і stress.txt)",
               "ukr": "і явні помилки наголосу",
               "omni": "(наголоси не чіпай)"}.get(engine, "(наголоси не чіпай)")
     return ("Прочитай AGENTS.md у поточній папці й виконай його. Спершу прочитай увесь оригінал і зрозумій "
@@ -320,9 +329,14 @@ def _engine(work: Path) -> str:
     try:
         from .config import Options
 
-        return Options.load(work / "options.json").engine
+        engine = Options.load(work / "options.json").engine
     except Exception:
         return "omni"
+    if engine == "cloud":  # without the stress dictionary there is no НАГОЛОСИ row: the plain «+» wording
+        import importlib.util
+
+        return "cloud" if importlib.util.find_spec("ukrainian_word_stress") else "ukr"
+    return engine
 
 
 def _stress_preview(work: Path, engine: str, *, any_engine: bool = False, acute: bool = False):
@@ -331,7 +345,7 @@ def _stress_preview(work: Path, engine: str, *, any_engine: bool = False, acute:
     any_engine: also for other voices (dictionary stress, for the --text stress file);
     acute: keep the combining acute (на́голос) instead of «+».
     """
-    if engine != "st" and not any_engine:
+    if engine not in ("st", "cloud") and not any_engine:
         return None
     try:
         import logging
@@ -370,7 +384,11 @@ def refresh_agents(work: Path) -> None:
         pass
 
 
-def export_review(work: Path) -> Path:
+def export_review(work: Path, preview=None) -> Path:
+    """Write review.md, its snapshot, AGENTS.md and the video's stress.txt for the current units.json.
+
+    preview: `unit -> text` for the read-only НАГОЛОСИ line, when the caller already holds the stress
+    dictionary (the web editor); otherwise it is loaded here for StyleTTS2 voices."""
     units = json.loads((work / "units.json").read_text(encoding="utf-8"))
     try:
         opts = json.loads((work / "options.json").read_text(encoding="utf-8"))
@@ -379,7 +397,7 @@ def export_review(work: Path) -> Path:
         src = "en"
     label = f"{src.upper()}:".ljust(4)
     engine = _engine(work)
-    preview = _stress_preview(work, engine)
+    preview = preview or _stress_preview(work, engine)
     path = work / REVIEW
     if path.exists():
         path.replace(work / "review.old.md")  # translation changed → keep the previous edits around
@@ -391,11 +409,7 @@ def export_review(work: Path) -> Path:
         tts = to_plus(u.get("tts", "")) if u.get("tts") else ""
         if tts == uk:
             tts = ""  # identical to UK → leave the line empty, less noise to review
-        budget = u.get("max_syl") or 0
-        syl = syllables(to_speech_text(u.get("tts") or uk))
-        warn = "  ⚠ задовго" if budget and syl > budget * 1.1 else ""
-        who = {"male": " · чол. голос", "female": " · жін. голос"}.get(u.get("gender") or "", "")
-        out.append(f"## {u['id']:04d}  {_ts(u['start'])}–{_ts(u['end'])}{who} · слот {slot(u):.1f} с · складів {syl}/{budget}{warn}")
+        out.append(block_header(u, uk, tts))
         out.append(f"{label} {u['text']}")
         out.append(f"UK:  {uk}")
         out.append(f"TTS: {tts}")
@@ -420,8 +434,105 @@ def export_review(work: Path) -> Path:
     return path
 
 
+def line_stats(u: dict, uk: str, tts: str) -> dict:
+    """Syllables of what will be spoken against the line's budget, as a block header shows them."""
+    budget = u.get("max_syl") or 0
+    syl = syllables(to_speech_text(tts or uk))
+    return {"syl": syl, "max_syl": budget, "over_budget": bool(budget and syl > budget * 1.1)}
+
+
+def block_header(u: dict, uk: str, tts: str) -> str:
+    """The `## …` line of a block: id, timing, detected voice, slot and syllables used / budget."""
+    s = line_stats(u, uk, tts)
+    warn = "  ⚠ задовго" if s["over_budget"] else ""
+    who = {"male": " · чол. голос", "female": " · жін. голос"}.get(u.get("gender") or "", "")
+    return (f"## {u['id']:04d}  {_ts(u['start'])}–{_ts(u['end'])}{who} · слот {slot(u):.1f} с · "
+            f"складів {s['syl']}/{s['max_syl']}{warn}")
+
+
 _BLOCK = re.compile(r"^##\s+(\d+)\b", re.M)
 _KEY = re.compile(r"^([A-ZА-ЯІЇЄҐ]{2,10}):")  # EN: / UK: / TTS: / НАГОЛОСИ:
+_STRESS_KEY = "наголоси"
+
+
+def set_line(text: str, uid: int, uk: str, tts: str, *, header: str | None = None,
+             stress: str | None = None) -> str:
+    """`review.md` with the `UK:` and `TTS:` values of block `uid` replaced; every other line stays.
+
+    header, stress: new text of the block's `## …` line and of its read-only `НАГОЛОСИ:` line; None
+    keeps them. Values wrapped onto following lines are replaced whole. Raises KeyError when the
+    block, or its `UK:` line, is not there."""
+    marks = list(_BLOCK.finditer(text))
+    k = next((i for i, m in enumerate(marks) if int(m.group(1)) == uid), None)
+    if k is None:
+        raise KeyError(uid)
+    start, end = marks[k].start(), marks[k + 1].start() if k + 1 < len(marks) else len(text)
+    lines = text[start:end].split("\n")
+    out = [lines[0] if header is None else header]
+    new = {"uk": f"UK:  {uk}", "tts": f"TTS: {tts}"}
+    if stress is not None:
+        new[_STRESS_KEY] = f"НАГОЛОСИ: {stress}"
+    at: dict[str, int] = {}
+    dropping = False  # inside the wrapped continuation of a value that was just replaced
+    for line in lines[1:]:
+        km = _KEY.match(line)
+        if km:
+            key = km.group(1).lower()
+            dropping = key in new
+            if dropping and key in at:
+                continue  # a second UK:/TTS: line in one block: the first one counts
+            if dropping:
+                at[key] = len(out)
+            out.append(new[key] if dropping else line)
+        elif dropping and line.strip() and not line.startswith("#"):
+            continue
+        else:
+            dropping = False
+            out.append(line)
+    if "uk" not in at:
+        raise KeyError(uid)
+    if "tts" not in at:  # the line was deleted by hand: put it back under UK:
+        out.insert(at["uk"] + 1, new["tts"])
+        at = {key: i + (i > at["uk"]) for key, i in at.items()} | {"tts": at["uk"] + 1}
+    if stress is not None and _STRESS_KEY not in at:
+        out.insert(at["tts"] + 1, new[_STRESS_KEY])
+    return text[:start] + "\n".join(out) + text[end:]
+
+
+def _unmarked(text: str) -> str:
+    return to_plus(text).replace("+", "")
+
+
+def carry_marks(old_uk: str, old_tts: str, new_uk: str) -> str | None:
+    """`TTS:` for an edited translation whose old `TTS:` was the old translation with stress marks.
+
+    The marks of the words that are still in the line are kept («Зам+ок відчинено.» + «Замок
+    зачинено.» → «Зам+ок зачинено.»); "" when none is left. None when the old `TTS:` differed from
+    the old translation in more than marks (numbers spelled out, names respelled): that text is the
+    user's to rewrite."""
+    from .stress import _WORD, parse_marked, plus_form
+
+    def same(s: str) -> str:
+        return " ".join(_unmarked(s).replace("’", "'").replace("ʼ", "'").split())
+
+    if not old_tts.strip() or same(old_tts) != same(old_uk):
+        return None if old_tts.strip() else ""
+    marked: dict[str, list[int | None]] = {}  # plain word → stressed vowel of each of its occurrences
+    for w in _WORD.findall(to_plus(old_tts)):
+        parsed = parse_marked(w) if "+" in w else None
+        marked.setdefault(_unmarked(w).lower(), []).append(parsed[1] if parsed else None)
+    seen: dict[str, int] = {}
+
+    def repl(m: re.Match) -> str:
+        w = m.group(0)
+        plain = _unmarked(w).lower()
+        n = seen[plain] = seen.get(plain, -1) + 1
+        marks_of = marked.get(plain)
+        idx = marks_of[min(n, len(marks_of) - 1)] if marks_of else None
+        return w if idx is None or "+" in to_plus(w) else plus_form(w, idx)
+
+    out = _WORD.sub(repl, new_uk)
+    return out if out != new_uk else ""
 
 
 def parse_review(text: str) -> dict[int, dict]:
@@ -449,6 +560,14 @@ def parse_review(text: str) -> dict[int, dict]:
     return items
 
 
+def resolved_edit(e: dict, before: dict, u: dict) -> tuple[str, str]:
+    """(uk, tts) a block of review.md stands for, given what was exported (`before`) and the unit."""
+    uk, tts = e["uk"], e.get("tts", "")
+    if uk != before.get("uk", u.get("uk", "")) and tts == before.get("tts", "") and tts:
+        tts = ""  # UK was rewritten but the old TTS left as is → read the new UK
+    return uk, tts
+
+
 def import_review(work: Path) -> int:
     """Merge review.md edits into units.json. Returns the number of changed lines."""
     path = work / REVIEW
@@ -462,10 +581,7 @@ def import_review(work: Path) -> int:
         e = edits.get(u["id"])
         if not e:
             continue
-        before = snap.get(str(u["id"]), {})
-        uk, tts = e["uk"], e.get("tts", "")
-        if uk != before.get("uk", u.get("uk", "")) and tts == before.get("tts", "") and tts:
-            tts = ""  # UK was rewritten but the old TTS left as is → read the new UK
+        uk, tts = resolved_edit(e, snap.get(str(u["id"]), {}), u)
         new_tts = tts or None
         old_tts = to_plus(u["tts"]) if u.get("tts") else None
         if uk != u.get("uk") or new_tts != old_tts:

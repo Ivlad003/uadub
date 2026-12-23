@@ -1,5 +1,5 @@
-"""LLM backends: mlx-lm in-process on Apple Silicon, a local Ollama server elsewhere, or an agent CLI
-(Claude Code, opencode, Codex, Gemini) used as a plain text model."""
+"""LLM backends: mlx-lm in-process on Apple Silicon, a local Ollama server elsewhere, an agent CLI
+(Claude Code, opencode, Codex, Gemini) used as a plain text model, or a model on openrouter.ai."""
 
 from __future__ import annotations
 
@@ -98,7 +98,43 @@ class OllamaLLM(LLM):
             pass
 
 
+class OpenRouterLLM(LLM):
+    """A chat model on openrouter.ai: «openrouter:google/gemma-4-26b-a4b-it» (ADR-040). NOT offline:
+    the text of the video goes to the cloud and each call is billed to the user's key."""
+
+    def __init__(self, model: str):
+        self.model = model
+        self.calls, self.cost = 0, 0.0
+
+    def probe(self) -> None:
+        """Fail before the stage starts when there is no key."""
+        from . import openrouter
+
+        openrouter.need_key()
+
+    def chat(self, system: str, user: str, *, max_tokens: int = 4096, temperature: float = 0.3) -> str:
+        from . import openrouter
+
+        text, usage = openrouter.chat(self.model, system, user, max_tokens=max_tokens, temperature=temperature)
+        self.calls += 1
+        try:
+            self.cost += float(usage.get("cost") or 0)
+        except (TypeError, ValueError):
+            pass
+        return text
+
+    def close(self) -> None:
+        if self.calls:
+            print(f"   • OpenRouter: запитів {self.calls}" + (f", ${self.cost:.4f}" if self.cost else ""), flush=True)
+            self.calls = 0
+
+
 AGENT_LLMS = ("claude", "opencode", "codex", "gemini")
+OPENROUTER = "openrouter:"
+
+
+def is_openrouter_llm(spec: str) -> bool:
+    return spec.startswith(OPENROUTER)
 
 
 def is_agent_llm(spec: str) -> bool:
@@ -106,7 +142,7 @@ def is_agent_llm(spec: str) -> bool:
 
 
 def is_local_mlx(spec: str) -> bool:
-    return not (spec.startswith("ollama:") or is_agent_llm(spec))
+    return not (spec.startswith("ollama:") or is_agent_llm(spec) or is_openrouter_llm(spec))
 
 
 def detect_vram() -> float | None:
@@ -184,6 +220,8 @@ class AgentCLILLM(LLM):
 def make_llm(spec: str) -> LLM:
     if spec.startswith("ollama:"):
         return OllamaLLM(spec.split(":", 1)[1])
+    if is_openrouter_llm(spec):
+        return OpenRouterLLM(spec[len(OPENROUTER):])
     if is_agent_llm(spec):
         return AgentCLILLM(spec)
     return MLXLLM(spec)

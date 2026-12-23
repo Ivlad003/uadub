@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uadub — редактор</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">uadub</div>
+  <div class="file"><span id="file-name">…</span><span id="voice" class="chip"></span></div>
+  <nav id="parts" aria-label="Частини відео" hidden></nav>
+  <div id="status" role="status"></div>
+  <button id="apply" class="primary" disabled>Застосувати</button>
+</header>
+<main>
+  <section id="stage" aria-label="Плеєр">
+    <div id="screen">
+      <video id="video" playsinline preload="metadata"></video>
+      <div id="overlay" hidden></div>
+    </div>
+    <audio id="dub" preload="auto"></audio>
+    <div id="transport">
+      <button id="pp" title="Відтворити / пауза (пробіл)" aria-label="Відтворити">▶</button>
+      <span id="clock">00:00.0</span>
+      <div class="seg" role="group" aria-label="Звук">
+        <button data-mode="orig" aria-pressed="true">Оригінал</button>
+        <button data-mode="dub" aria-pressed="false">Дубляж</button>
+      </div>
+      <label class="check"><input type="checkbox" id="follow" checked> стежити за реплікою</label>
+    </div>
+    <div id="strip" title="Клацніть, щоб перейти до цього місця">
+      <div id="strip-inner">
+        <div class="lane" id="lane-orig"></div>
+        <div class="lane" id="lane-dub"></div>
+      </div>
+      <div id="playhead"></div>
+    </div>
+    <div class="legend"><span class="key orig"></span> оригінал <span class="key dub"></span> дубляж
+      <span id="strip-range"></span></div>
+    <p id="keys">Пробіл — відтворити чи зупинити · ↑ ↓ — репліки · Enter — програти репліку</p>
+  </section>
+  <section id="lines" aria-label="Репліки"></section>
+</main>
+<aside id="job" hidden aria-live="polite">
+  <div class="job-head">
+    <strong id="job-title"></strong><span id="job-state"></span>
+    <span class="grow"></span>
+    <button id="job-cancel">Скасувати</button><button id="job-close">Закрити</button>
+  </div>
+  <div id="job-progress"></div>
+  <pre id="job-log"></pre>
+</aside>
+<div id="pop" hidden role="dialog" aria-label="Наголос у слові"></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

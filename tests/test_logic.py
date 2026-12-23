@@ -2446,3 +2446,715 @@ def test_agent_command_line_per_platform(tmp_path):
     win = agent_command_line(d, 'say "hi" $x', platform="win32", agent="opencode run")
     assert "&&" not in win and win.startswith("cd '") and f"; opencode run " in win
     assert '"say ""hi"" `$x"' in win
+
+
+# ---------------------------------------------------------------------------
+# Web editor (docs/superpowers/specs/2026-12-23-web-editor-design.md)
+_REVIEW_MD = (
+    "# header\n\n"
+    "## 0001  00:00.0–00:02.0 · слот 2.5 с · складів 2/10\nEN:  The castle.\nUK:  Замок.\nTTS: \nНАГОЛОСИ: З+амок.\n\n"
+    "## 0002  00:03.0–00:05.0 · слот 2.5 с · складів 3/10\nEN:  Five apples.\nUK:  5 яблук\n   і груша.\n"
+    "TTS: П'ять яблук\n  і груша.\n\n"
+    "---\n\n**Немає в словнику:** слово\n"
+)
+
+
+def test_set_line_replaces_one_block_and_keeps_the_rest():
+    import pytest
+
+    from uadub.review import parse_review, set_line
+
+    out = set_line(_REVIEW_MD, 2, "Шість яблук.", "")
+    assert parse_review(out) == {1: {"uk": "Замок.", "tts": ""}, 2: {"uk": "Шість яблук.", "tts": ""}}
+    head = _REVIEW_MD[: _REVIEW_MD.index("## 0002")]
+    assert out.startswith(head) and out.endswith("---\n\n**Немає в словнику:** слово\n")
+    assert "груша" not in out  # the wrapped continuation lines went with their values
+    out = set_line(_REVIEW_MD, 1, "Замок.", "Зам+ок.", header="## 0001  новий", stress="Зам+ок.")
+    assert "## 0001  новий\nEN:  The castle.\nUK:  Замок.\nTTS: Зам+ок.\n" in out
+    assert "НАГОЛОСИ: Зам+ок.\n\n## 0002" in out and out.endswith(_REVIEW_MD[_REVIEW_MD.index("## 0002"):])
+    # a TTS: line deleted by hand comes back under UK:; a missing НАГОЛОСИ: line is added when asked for
+    cut = _REVIEW_MD.replace("TTS: \nНАГОЛОСИ: З+амок.\n", "")
+    assert "UK:  Замок.\nTTS: Зам+ок.\n\n## 0002" in set_line(cut, 1, "Замок.", "Зам+ок.")
+    assert "UK:  Замок.\nTTS: \nНАГОЛОСИ: З+амок.\n\n## 0002" in set_line(cut, 1, "Замок.", "", stress="З+амок.")
+    with pytest.raises(KeyError):
+        set_line(_REVIEW_MD, 7, "x", "")
+
+
+def test_carry_marks_keeps_stress_of_words_that_stay():
+    from uadub.review import carry_marks
+
+    assert carry_marks("Замок відчинено.", "Зам+ок відчинено.", "Замок зачинено.") == "Зам+ок зачинено."
+    assert carry_marks("Замок відчинено.", "Зам+ок відчинено.", "Двері зачинено.") == ""
+    assert carry_marks("Замок.", "Замо́к.", "Той замок") == "Той зам+ок"  # an acute works; the new word keeps its case
+    assert carry_marks("Замок і замок.", "З+амок і зам+ок.", "Замок, а не замок.") == "З+амок, а не зам+ок."
+    assert carry_marks("5 яблук.", "П'ять яблук.", "6 яблук.") is None  # TTS was a respelling: not ours to rewrite
+    assert carry_marks("Замок.", "", "Двері.") == ""
+
+
+def test_stress_variants_and_dictionary_entries(tmp_path, monkeypatch):
+    import pytest
+
+    from uadub import stress
+
+    monkeypatch.setattr(stress, "DEFAULT_DICT", tmp_path / "global.txt")
+    work = tmp_path / "w"
+    work.mkdir()
+    readings = {b"x": [(["upos=NOUN", "Case=Nom"], [2]), (["upos=NOUN", "Case=Gen"], [4]), (["upos=NOUN", "Case=Acc"], [2])],
+                b"y": [([], [2])], b"z": [(["upos=NOUN"], [2, 6])]}
+    fake = ({"замок": [b"x"], "Замок": [b"y"], "помилка": [b"z"]}, readings.__getitem__)
+    info = stress.variants(" зам+ок ", work, dictionary=fake)
+    assert info["word"] == "замок" and info["own"] is None and info["installed"]
+    assert [(v["marked"], v["notes"]) for v in info["forms"][0]["variants"]] == [
+        ("з+амок", ["іменник наз.", "іменник знах."]), ("зам+ок", ["іменник род."])]
+    assert not info["forms"][0]["both_ok"] and not info["forms"][0]["proper"]
+    proper = stress.variants("Замок", work, dictionary=fake)["forms"]
+    assert [f["proper"] for f in proper] == [False, True] and proper[1]["variants"][0]["notes"] == ["усі форми"]
+    assert stress.variants("помилка", work, dictionary=fake)["forms"][0]["both_ok"]
+    assert stress.variants("слово", work, dictionary=fake)["forms"] == []
+
+    path = work / "stress.txt"
+    path.write_text("# наголоси\nкілом+етр  # довжина\nзамок = замо́к\nв+ипадок зам+ок\n", encoding="utf-8")
+    assert stress.set_entry(path, "З+амок") == "з+амок"
+    assert path.read_text(encoding="utf-8") == "# наголоси\nкілом+етр  # довжина\nв+ипадок\nз+амок\n"
+    assert stress.variants("замок", work, dictionary=fake)["own"] == "з+амок"
+    assert stress.set_entry(tmp_path / "new" / "stress.txt", "кіломе́тр") == "кілом+етр"
+    for bad in ("замок", "два сл+ова", "word", "зам+к"):
+        with pytest.raises(ValueError):
+            stress.set_entry(path, bad)
+
+
+def _web_folder(tmp_path, monkeypatch, *, voice="st"):
+    """A finished work folder without audio: three lines, a current review.md, a recorded tts stage."""
+    import json
+
+    from uadub import stress
+    from uadub.config import STAGES, Options
+    from uadub.review import export_review, review_hash
+
+    monkeypatch.setattr(stress, "DEFAULT_DICT", tmp_path / "global-stress.txt")
+    w = tmp_path / "talk.uadub"
+    w.mkdir()
+    opt = Options(input=str(tmp_path / "talk.mp4"), output=str(tmp_path / "talk.uk.mp4"), workdir=str(w), voice=voice,
+                  llm="x")
+    opt.save(w / "options.json")
+    units = [
+        {"id": 1, "start": 0.5, "end": 2.5, "slot_end": 3.0, "text": "The lock is old.", "uk": "Замок старий.",
+         "tts": "Замо\u0301к старий.", "max_syl": 10, "gender": "male", "tts_len": 1.0, "dub_start": 0.5,
+         "dub_end": 1.5, "speed": 1.0},
+        {"id": 2, "start": 3.0, "end": 5.0, "slot_end": 5.5, "text": "It weighs 12 kg.", "uk": "Він важить 12 кг.",
+         "tts": "Він важить дванадцять кілограмів.", "max_syl": 10},
+        {"id": 3, "start": 6.0, "end": 7.0, "slot_end": 7.2, "text": "Go.", "uk": "Ходімо просто зараз усі разом.",
+         "max_syl": 5, "tts_len": 2.0, "dub_start": 6.0, "dub_end": 8.0, "speed": 1.25},
+    ]
+    (w / "units.json").write_text(json.dumps(units, ensure_ascii=False), encoding="utf-8")
+    (w / "meta.json").write_text(json.dumps({"duration": 9.0}), encoding="utf-8")
+    state = {s: opt.fingerprint(s) for s in STAGES}
+    (w / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr("uadub.review._stress_preview", lambda *a, **k: None)  # no dictionary in the tests
+    export_review(w)
+    state["review_export"] = state["translate"]
+    state["tts"] = opt.fingerprint("tts") | {"review": review_hash(w)}
+    (w / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    return w, opt
+
+
+def test_web_line_records_and_saving(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    from uadub.review import import_review, parse_review
+    from uadub.web.project import Conflict, line_records, pending, project_info, save_line
+
+    w, opt = _web_folder(tmp_path, monkeypatch)
+    one, two, three = line_records(w)
+    assert (one["uk"], one["tts"], one["edited"], one["src"]) == ("Замок старий.", "Зам+ок старий.", False, "The lock is old.")
+    assert one["clip"] == {"len": 1.0, "dub_start": 0.5, "dub_end": 1.5, "speed": 1.0, "over_slot": False, "file": False}
+    assert two["clip"] is None and (two["syl"], two["max_syl"], two["over_budget"]) == (10, 10, False)
+    assert three["over_budget"] and three["clip"]["over_slot"] and three["tts"] == ""
+    assert not pending(w, opt) and project_info(w)["parts"] == [
+        {"n": 1, "start": 0.0, "end": 9.0, "lines": 3, "translated": True, "pending": False}]
+
+    # the translation changes under a spoken text that was the translation with a stress mark: the mark is carried
+    rec, note = save_line(w, 1, "Замок  дуже старий. ", "Зам+ок старий.", {"uk": "Замок старий.", "tts": "Зам+ок старий."})
+    assert (rec["uk"], rec["tts"], rec["edited"], note) == ("Замок дуже старий.", "Зам+ок дуже старий.", True, None)
+    assert pending(w, opt) and rec["voiced"] == {"uk": "Замок старий.", "tts": "Зам+ок старий."}
+    # … under a respelling: it stays, with a note; a spoken text equal to the translation is stored as empty
+    rec, note = save_line(w, 2, "Він важить 15 кг.", "Він важить дванадцять кілограмів.")
+    assert (rec["tts"], note) == ("Він важить дванадцять кілограмів.", "tts_mismatch")
+    rec, note = save_line(w, 3, "Ходімо.", "Ходімо.")
+    assert (rec["tts"], rec["syl"], rec["over_budget"], note) == ("", 3, False, None)
+    text = (w / "review.md").read_text(encoding="utf-8")
+    assert "· складів 3/5\n" in text and "⚠ задовго" not in text.split("## 0003")[1]
+    assert parse_review(text)[2] == {"uk": "Він важить 15 кг.", "tts": "Він важить дванадцять кілограмів."}
+    # the base no longer matches the file (a hand edit, an agent): nothing is written
+    with pytest.raises(Conflict) as c:
+        save_line(w, 3, "Ходімо вже.", "", {"uk": "Ходімо просто зараз усі разом.", "tts": ""})
+    assert c.value.record["uk"] == "Ходімо." and "Ходімо вже." not in (w / "review.md").read_text(encoding="utf-8")
+    with pytest.raises(KeyError):
+        save_line(w, 9, "x", "")
+    with pytest.raises(ValueError):
+        save_line(w, 1, "x" * 3000, "")
+    # the pipeline's own import reads exactly what the editor shows, the kept respelling included
+    assert import_review(w) == 3
+    units = {u["id"]: u for u in json.loads((w / "units.json").read_text(encoding="utf-8"))}
+    assert units[2]["uk"] == "Він важить 15 кг." and units[2]["tts"] == "Він важить дванадцять кілограмів."
+    assert units[1]["tts"] == "Зам+ок дуже старий." and "tts" not in units[3]
+    assert not any(r["edited"] for r in line_records(w))
+    # a newer translation makes review.md stale: the editor refuses to write into it
+    state = json.loads((w / "state.json").read_text(encoding="utf-8"))
+    state["translate"]["version"] = -1
+    (w / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(LookupError):
+        save_line(w, 1, "x", "")
+
+
+def test_web_export_keeps_a_finished_dub_current(tmp_path, monkeypatch):
+    import json
+
+    from uadub.review import review_hash
+    from uadub.web.project import ensure_review, line_records, load_parts, pending, review_valid
+
+    w, opt = _web_folder(tmp_path, monkeypatch)
+    for name in ("review.md", ".review-export.json", "stress.txt", "AGENTS.md"):  # a run that never paused for review
+        (w / name).unlink()
+    state = json.loads((w / "state.json").read_text(encoding="utf-8"))
+    del state["review_export"]
+    state["tts"] = opt.fingerprint("tts") | {"review": review_hash(w)}
+    (w / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    assert not review_valid(w) and not pending(w, opt) and line_records(w)[0]["tts"] == "Зам+ок старий."
+    assert ensure_review(w, opt) and review_valid(w) and (w / "stress.txt").exists()
+    assert not pending(w, opt)  # opening the editor must not make the next run re-voice everything
+    assert not ensure_review(w, opt)
+    (w / "stress.txt").write_text("зам+ок\n", encoding="utf-8")
+    assert pending(w, opt)  # … but a real change does
+
+    master = tmp_path / "long.uadub"
+    master.mkdir()
+    (master / "plan.json").write_text(json.dumps({"parts": [{"n": 1, "start": 0, "end": 300.5}, {"n": 2, "start": 300.5, "end": 580}]}))
+    parts = load_parts(master)
+    assert [(p.n, p.start, p.end, p.work.name) for p in parts] == [(1, 0.0, 300.5, "01"), (2, 300.5, 580.0, "02")]
+    assert load_parts(w)[0].work == w and load_parts(w)[0].end == 9.0
+
+
+def test_web_media_choices(tmp_path):
+    from uadub.web.media import browser_playable, clip_file, dub_file, proxy_command, proxy_path
+
+    def info(fmt, video=None, audio="aac", pix="yuv420p"):
+        streams = ([{"codec_type": "video", "codec_name": video, "pix_fmt": pix}] if video else []) + (
+            [{"codec_type": "audio", "codec_name": audio}] if audio else [])
+        return {"format": {"format_name": fmt}, "streams": streams}
+
+    mp4 = "mov,mp4,m4a,3gp,3g2,mj2"
+    assert browser_playable(info(mp4, "h264"), ".mp4") and browser_playable(info(mp4, "h264", None), ".mov")
+    assert not browser_playable(info(mp4, "hevc"), ".mp4")
+    assert not browser_playable(info(mp4, "h264", pix="yuv420p10le"), ".mp4")
+    assert not browser_playable(info(mp4, "h264", "ac3"), ".mp4")
+    assert not browser_playable(info("matroska,webm", "h264"), ".mkv")
+    assert browser_playable(info("matroska,webm", "vp9", "opus"), ".webm")
+    assert browser_playable(info("mp3", None, "mp3"), ".mp3") and browser_playable(info("wav", None, "pcm_s16le"), ".wav")
+    assert browser_playable(info(mp4, None, "aac"), ".m4a") and not browser_playable(info(mp4, None, "alac"), ".m4a")
+    assert not browser_playable(info("avi", "mpeg4", "mp3"), ".avi")
+    cmd = proxy_command(tmp_path / "in.mkv", tmp_path / "out.mp4", video=True, encoder=("-c:v", "libx264"))
+    assert cmd[:6] == ["ffmpeg", "-nostdin", "-hide_banner", "-y", "-i", str(tmp_path / "in.mkv")]
+    assert "0:a:0?" in cmd and "-force_key_frames" in cmd and cmd[-1] == str(tmp_path / "out.mp4")
+    assert "-vn" in proxy_command(tmp_path / "in.wma", tmp_path / "out.m4a", video=False)
+    assert proxy_path(tmp_path, video=True).name == "proxy.mp4" and proxy_path(tmp_path, video=False).name == "proxy.m4a"
+    assert dub_file(tmp_path) is None and clip_file(tmp_path, 3) is None
+    (tmp_path / "dub.flac").write_bytes(b"x")
+    assert dub_file(tmp_path).name == "dub.flac"
+    (tmp_path / "mix.wav").write_bytes(b"x")
+    (tmp_path / "tts").mkdir()
+    (tmp_path / "tts" / "0003.wav").write_bytes(b"x")
+    assert dub_file(tmp_path).name == "mix.wav" and clip_file(tmp_path, 3).name == "0003.wav"
+
+
+def test_web_job_log_and_process_group():
+    from uadub.web.jobs import LogBuffer, job_env, kill_command, popen_group
+
+    log = LogBuffer(keep=3)
+    log.feed("[1/7] Крок…\n\r 10%|#".encode())
+    assert log.since(0) == (["[1/7] Крок…"], 1) and log.current == "10%|#"
+    data = "\r 50%|###\r100%|#####\n   ✓ 2 с\n".encode()
+    log.feed(data[:7])  # a chunk may end inside a character or a line
+    log.feed(data[7:])
+    assert log.since(1) == (["100%|#####", "   ✓ 2 с"], 3) and log.current == ""
+    log.feed(b"a\nb\n\n")
+    assert log.since(0) == (["   ✓ 2 с", "a", "b"], 5) and log.since(4) == (["b"], 5) and log.since(9) == ([], 5)
+    assert popen_group("darwin") == {"start_new_session": True} and "creationflags" in popen_group("win32")
+    assert kill_command(42, "linux") is None and kill_command(42, "win32") == ["taskkill", "/PID", "42", "/T", "/F"]
+    assert job_env({"A": "1"})["PYTHONUNBUFFERED"] == "1"
+
+
+def test_web_access_check():
+    from uadub.web.app import check_access
+
+    ok = dict(token="secret", port=8717)
+    assert check_access("/", "127.0.0.1:8717", None, "secret", **ok) == "login"
+    assert check_access("/", "127.0.0.1:8717", None, "wrong", **ok) == "forbidden"
+    assert check_access("/", "localhost:8717", "secret", None, **ok) == "ok"
+    assert check_access("/api/project", "127.0.0.1:8717", "secret", None, **ok) == "ok"
+    assert check_access("/api/project", "127.0.0.1:8717", None, "secret", **ok) == "forbidden"  # the token only logs in at /
+    assert check_access("/media/input", "127.0.0.1:8717", "other", None, **ok) == "forbidden"
+    assert check_access("/api/project", "evil.example:8717", "secret", None, **ok) == "forbidden"  # DNS rebinding
+    assert check_access("/api/project", "127.0.0.1:9999", "secret", None, **ok) == "forbidden"
+    assert check_access("/static/app.js", "127.0.0.1:8717", None, None, **ok) == "ok"
+
+
+def test_web_api(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    import pytest
+
+    pytest.importorskip("starlette")
+    pytest.importorskip("httpx")
+    from starlette.testclient import TestClient
+
+    from uadub.web.app import create_app
+
+    w, _ = _web_folder(tmp_path, monkeypatch)
+
+    class NoDictionary:  # the stress row without the dictionary: the user's own marks
+        def for_work(self, work, opt):
+            return (lambda uk, tts: tts or uk), False
+
+    stub = [sys.executable, "-c", "print('[5/7] Озвучую…'); print('готово')"]
+    app = create_app(w, token="tok", port=8717, apply_cmd=stub, previewer=NoDictionary())
+    c = TestClient(app, base_url="http://127.0.0.1:8717", follow_redirects=False)
+    assert c.get("/api/project").status_code == 403
+    assert c.get("/", params={"t": "bad"}).status_code == 403
+    r = c.get("/", params={"t": "tok"})
+    assert r.status_code == 303 and r.headers["location"] == "/" and "httponly" in r.headers["set-cookie"].lower()
+    assert "samesite=strict" in r.headers["set-cookie"].lower()
+    page = c.get("/")
+    assert page.status_code == 200 and "default-src 'self'" in page.headers["content-security-policy"]
+    assert c.get("/static/app.js").status_code == 200
+    assert c.get("/api/project", headers={"host": "evil.example"}).status_code == 403
+
+    p = c.get("/api/project").json()
+    assert p["name"] == "talk.mp4" and p["engine"] == "st" and p["media"] == {"url": None, "state": "missing", "video": False}
+    assert p["parts"][0]["dub"] is None and not p["parts"][0]["pending"] and p["job"]["state"] == "idle"
+    lines = c.get("/api/parts/1/lines").json()
+    assert lines["editable"] and [x["id"] for x in lines["lines"]] == [1, 2, 3]
+    assert c.get("/api/parts/7/lines").status_code == 404
+    assert c.get("/api/parts/1/stress").json() == {"full": False, "lines": {
+        "1": "Зам+ок старий.", "2": "Він важить дванадцять кілограмів.", "3": "Ходімо просто зараз усі разом."}}
+
+    base = {"uk": "Ходімо просто зараз усі разом.", "tts": ""}
+    r = c.put("/api/parts/1/lines/3", json={"uk": "Ходімо.", "tts": "", "base": base})
+    assert r.status_code == 200 and r.json()["line"]["edited"] and r.json()["line"]["stress"] == "Ходімо."
+    r = c.put("/api/parts/1/lines/3", json={"uk": "Ходімо вже.", "tts": "", "base": base})
+    assert r.status_code == 409 and r.json()["error"] == "conflict" and r.json()["line"]["uk"] == "Ходімо."
+    assert c.put("/api/parts/1/lines/9", json={"uk": "x", "tts": ""}).status_code == 404
+    assert c.put("/api/parts/1/lines/3", json={"uk": 5}).status_code == 400
+    assert c.put("/api/parts/1/lines/3", content=b"{").status_code == 400
+    assert c.get("/api/project").json()["parts"][0]["pending"]
+
+    r = c.put("/api/stress", json={"word": "Зам+ок", "scope": "video"})
+    assert r.json() == {"entry": "зам+ок", "files": 1} and (w / "stress.txt").read_text(encoding="utf-8").endswith("зам+ок\n")
+    assert c.put("/api/stress", json={"word": "замок", "scope": "video"}).status_code == 400
+    assert c.put("/api/stress", json={"word": "зам+ок", "scope": "nowhere"}).status_code == 400
+    assert c.put("/api/stress", json={"word": "кілом+етр", "scope": "all"}).json()["entry"] == "кілом+етр"
+    assert (tmp_path / "global-stress.txt").read_text(encoding="utf-8") == "кілом+етр\n"
+    assert c.get("/api/stress/variants", params={"word": "замок"}).json()["own"] == "зам+ок"
+
+    assert c.post("/api/job", json={"kind": "apply"}).json()["error"] == "missing_input"  # no input video here
+    (tmp_path / "talk.mp4").write_bytes(b"")
+    assert c.post("/api/job", json={"kind": "nope"}).status_code == 400
+    assert c.post("/api/job", json={"kind": "apply"}).json()["state"] in ("running", "done")
+    for _ in range(100):
+        job = c.get("/api/job", params={"since": 0}).json()
+        if job["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert (job["kind"], job["state"], job["lines"]) == ("apply", "done", ["[5/7] Озвучую…", "готово"])
+    assert c.get("/api/job", params={"since": 1}).json()["lines"] == ["готово"]
+    assert c.delete("/api/job").json() == {"cancelled": False}
+    assert c.get("/media/parts/1/dub").status_code == 404 and c.get("/media/parts/1/clips/1").status_code == 404
+    (w / "mix.wav").write_bytes(b"RIFF0123456789")
+    r = c.get("/media/parts/1/dub", headers={"range": "bytes=4-7"})
+    assert r.status_code == 206 and r.content == b"0123" and r.headers["content-type"] == "audio/wav"
+
+
+def test_web_cli_entry_points(tmp_path, monkeypatch):
+    import pytest
+
+    from uadub.cli import build_parser, saved_options, web_workdir
+
+    args = build_parser().parse_args(["talk.mp4", "--web"])
+    assert args.web and args.rerun is None and "--rerun" not in build_parser().format_help()
+    video = tmp_path / "my talk.mp4"
+    assert web_workdir(str(video), None) == (tmp_path / "my talk.uadub").resolve()
+    assert web_workdir(str(video), str(tmp_path / "w")) == (tmp_path / "w").resolve()
+    folder = tmp_path / "x.uadub"
+    folder.mkdir()
+    assert web_workdir(str(folder), None) == folder.resolve()  # the work folder itself in place of the video
+    with pytest.raises(SystemExit):
+        web_workdir(None, None, cwd=tmp_path)
+    with pytest.raises(SystemExit) as e:
+        saved_options(folder)
+    assert "options.json" in str(e.value)
+    w, _ = _web_folder(tmp_path, monkeypatch)
+    moved = tmp_path / "moved.uadub"
+    w.rename(moved)
+    assert saved_options(moved).workdir == str(moved) and web_workdir(None, None, cwd=moved) == moved.resolve()
+
+
+# ---- cloud mode on OpenRouter (ADR-040) --------------------------------------------------------
+
+def test_openrouter_key_lookup(tmp_path, monkeypatch):
+    import pytest
+
+    from uadub import openrouter
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv(openrouter.KEY_ENV, raising=False)
+    assert openrouter.key_file() == tmp_path / ".config" / "uadub" / "openrouter.key"
+    assert openrouter.find_key() is None
+    with pytest.raises(openrouter.OpenRouterError) as e:
+        openrouter.need_key()
+    assert openrouter.KEY_ENV in str(e.value) and "openrouter.key" in str(e.value)
+    openrouter.key_file().parent.mkdir(parents=True)
+    openrouter.key_file().write_text("  from-file\n", encoding="utf-8")
+    assert openrouter.need_key() == "from-file"
+    monkeypatch.setenv(openrouter.KEY_ENV, "from-env ")
+    assert openrouter.need_key() == "from-env"  # the variable wins
+
+
+def test_openrouter_request_retries_and_explains():
+    import io
+    import urllib.error
+
+    import pytest
+
+    from uadub import openrouter
+
+    class Reply:
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, data):
+            self.data = data
+
+        def read(self):
+            return self.data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def http_error(code, body=b""):
+        return urllib.error.HTTPError("u", code, "x", {}, io.BytesIO(body))
+
+    calls, naps = [], []
+
+    def opener(req, timeout):
+        calls.append(req)
+        if len(calls) == 1:
+            raise http_error(429)
+        if len(calls) == 2:
+            raise urllib.error.URLError("down")
+        return Reply(b'{"ok": 1}')
+
+    data, kind = openrouter.request("/x", {"a": 1}, key="secret", opener=opener, sleep=naps.append)
+    assert data == b'{"ok": 1}' and "json" in kind and len(calls) == 3 and naps == [2.0, 4.0]
+    assert calls[0].get_header("Authorization") == "Bearer secret" and calls[0].get_method() == "POST"
+    assert calls[0].full_url == openrouter.API + "/x" and b'"a": 1' in calls[0].data
+    assert set(k.lower() for k in calls[0].headers) == {"content-type", "authorization"}  # nothing about the user
+
+    def refuse(code, body=b""):
+        def opener(req, timeout):
+            calls.append(req)
+            raise http_error(code, body)
+        return opener
+
+    calls.clear()
+    with pytest.raises(openrouter.OpenRouterError) as e:  # a bad key is not retried, and is not echoed
+        openrouter.request("/x", {}, key="secret", opener=refuse(401, b'{"error": {"message": "No auth"}}'), sleep=naps.append)
+    assert e.value.code == 401 and len(calls) == 1 and "ключ" in str(e.value) and "No auth" in str(e.value)
+    assert "secret" not in str(e.value)
+    with pytest.raises(openrouter.OpenRouterError) as e:
+        openrouter.request("/x", {}, key="k", opener=refuse(402), sleep=naps.append)
+    assert "коштів" in str(e.value)
+    calls.clear()
+    with pytest.raises(openrouter.OpenRouterError):  # busy all the way: given up after the retries
+        openrouter.request("/x", {}, key="k", retries=2, opener=refuse(503), sleep=naps.append)
+    assert len(calls) == 3
+
+    calls.clear()
+    openrouter.request("/models", key="", opener=lambda req, timeout: calls.append(req) or Reply(b"{}"))
+    assert calls[0].get_method() == "GET" and calls[0].get_header("Authorization") is None  # the public catalogue
+
+
+def test_openrouter_calls_build_the_right_bodies(monkeypatch):
+    import base64
+    import json
+
+    import pytest
+
+    from uadub import openrouter
+
+    sent = []
+
+    def fake(reply, kind="application/json"):
+        def request(path, body=None, **kw):
+            sent.append((path, body))
+            return reply, kind
+        monkeypatch.setattr(openrouter, "request", request)
+
+    fake(json.dumps({"choices": [{"message": {"content": "так"}}], "usage": {"cost": 0.001}}).encode())
+    assert openrouter.chat("m", "sys", "user", max_tokens=10, temperature=0.1) == ("так", {"cost": 0.001})
+    path, body = sent[-1]
+    assert path == "/chat/completions" and body["model"] == "m" and body["max_tokens"] == 10
+    assert [m["role"] for m in body["messages"]] == ["system", "user"] and "response_format" not in body
+    fake(b'{"error": {"message": "model is overloaded"}}')
+    with pytest.raises(openrouter.OpenRouterError, match="overloaded"):
+        openrouter.chat("m", "s", "u")
+
+    fake(b"ID3-audio", "audio/mpeg")
+    assert openrouter.speech("tts", "Привіт", "Dmytro", speed=1.2, fmt="wav") == b"ID3-audio"
+    assert sent[-1] == ("/audio/speech", {"model": "tts", "input": "Привіт", "response_format": "wav",
+                                          "voice": "Dmytro", "speed": 1.2})
+    openrouter.speech("tts", "Привіт", None, speed=1.0)
+    assert "speed" not in sent[-1][1] and "voice" not in sent[-1][1]  # nothing the model may not know
+    fake(b'{"error": {"message": "voice not found"}}')
+    with pytest.raises(openrouter.OpenRouterError, match="voice not found"):
+        openrouter.speech("tts", "x", "nobody")
+
+    fake(b'{"text": "hi", "words": []}')
+    assert openrouter.transcribe("stt", b"\x00\x01", "flac", language="en")["text"] == "hi"
+    path, body = sent[-1]
+    assert path == "/audio/transcriptions" and body["language"] == "en" and body["response_format"] == "verbose_json"
+    assert body["input_audio"] == {"data": base64.b64encode(b"\x00\x01").decode(), "format": "flac"}
+    assert body["timestamp_granularities"] == ["word", "segment"]
+
+    catalogue = [{"id": "other"}, {"id": "tts", "output_modalities": [{"supported_parameters": {
+        "voice": {"values": ["Dmytro", "Oksana"]}, "response_format": {"values": ["mp3", "wav"]},
+        "speed": {"min": 0.5, "max": 1.5}}}]}]
+    assert openrouter.speech_model("tts", catalogue) == {"voices": ["Dmytro", "Oksana"], "formats": ["mp3", "wav"],
+                                                         "speed": (0.5, 1.5)}
+    assert openrouter.speech_model("unknown", catalogue) == {"voices": [], "formats": [], "speed": None}
+
+    def down(path, body=None, **kw):
+        raise openrouter.OpenRouterError("offline")
+
+    monkeypatch.setattr(openrouter, "request", down)
+    assert openrouter.speech_model("tts")["speed"] is None  # no catalogue: the request itself decides
+
+
+def test_cloud_voices_and_options(tmp_path):
+    from uadub.config import (CLOUD_DEFAULT_FEMALE, CLOUD_DEFAULT_MALE, CLOUD_TTS, CLOUD_VOICES, Options, cloud_voice,
+                              find_cloud_voice, is_cloud_voice)
+    from uadub.tts import parse_voice
+
+    base = dict(input="a.mp4", output="a.uk.mp4", workdir=str(tmp_path))
+    assert is_cloud_voice("openrouter") and is_cloud_voice("openrouter:Oksana") and is_cloud_voice("duo:openrouter")
+    assert not is_cloud_voice("dmytro") and not is_cloud_voice("st") and not is_cloud_voice("duo:st")
+    assert find_cloud_voice("oksana") == "Oksana" and find_cloud_voice("nobody") is None
+    assert cloud_voice("") == (CLOUD_TTS, CLOUD_DEFAULT_MALE) and cloud_voice("Olena") == (CLOUD_TTS, "Olena")
+    assert cloud_voice("elevenlabs/eleven-v3@george") == ("elevenlabs/eleven-v3", "george")
+    assert parse_voice("openrouter") == ("cloud", f"{CLOUD_TTS}@{CLOUD_DEFAULT_MALE}")
+    assert parse_voice("openrouter:Oksana") == ("cloud", f"{CLOUD_TTS}@Oksana")
+    assert parse_voice("openrouter:elevenlabs/eleven-v3@george") == ("cloud", "elevenlabs/eleven-v3@george")
+    assert parse_voice("duo:openrouter") == ("cloud_duo", f"{CLOUD_TTS}@{CLOUD_DEFAULT_MALE},{CLOUD_TTS}@{CLOUD_DEFAULT_FEMALE}")
+    assert parse_voice("duo:openrouter:Ostap,Olena") == ("cloud_duo", f"{CLOUD_TTS}@Ostap,{CLOUD_TTS}@Olena")
+    assert parse_voice("duo:st")[0] == "st_duo" and parse_voice("dmytro") == ("preset", "dmytro")  # the others as before
+    assert set(CLOUD_VOICES.values()) == {"male", "female"}
+
+    cloud = Options(voice="openrouter", **base)
+    assert cloud.engine == "cloud" and cloud.speaker_gender == "male"
+    assert Options(voice="openrouter:Oksana", **base).speaker_gender == "female"
+    assert Options(voice="duo:openrouter", **base).engine == "cloud"
+    # the cloud voice has its own version; the local engines keep theirs, so their caches survive
+    assert cloud.fingerprint("tts")["version"] == 1
+    assert Options(voice="st", **base).fingerprint("tts")["version"] == 9
+    assert Options(voice="dmytro", **base).fingerprint("tts")["version"] == 4
+    assert Options(voice="clone", **base).fingerprint("tts")["version"] == 4
+    assert cloud.fingerprint("tts") != Options(voice="openrouter:Oksana", **base).fingerprint("tts")
+
+
+def test_openrouter_llm_is_chosen_and_counts_cost(monkeypatch):
+    from uadub import openrouter
+    from uadub.llm import OpenRouterLLM, is_agent_llm, is_local_mlx, is_openrouter_llm, make_llm
+
+    llm = make_llm("openrouter:google/gemma-4-26b-a4b-it")
+    assert isinstance(llm, OpenRouterLLM) and llm.model == "google/gemma-4-26b-a4b-it"
+    assert is_openrouter_llm("openrouter:x") and not is_local_mlx("openrouter:x") and not is_agent_llm("openrouter:x")
+    assert is_local_mlx("mlx-community/gemma") and not is_openrouter_llm("ollama:gemma3:12b")
+    seen = []
+
+    def chat(model, system, user, **kw):
+        seen.append((model, system, user, kw))
+        return "відповідь", {"cost": "0.002"}
+
+    monkeypatch.setattr(openrouter, "chat", chat)
+    assert llm.chat("sys", "user", max_tokens=7, temperature=0.2) == "відповідь"
+    assert seen == [("google/gemma-4-26b-a4b-it", "sys", "user", {"max_tokens": 7, "temperature": 0.2})]
+    assert llm.calls == 1 and abs(llm.cost - 0.002) < 1e-9
+
+
+def test_cloud_asr_chunks_and_word_times():
+    import numpy as np
+
+    from uadub.asr import (BACKENDS, chunk_plan, choose_asr_backend, close_word_ends, default_asr_model, is_cached,
+                           openrouter_words)
+    from uadub.config import CLOUD_ASR, CLOUD_WHISPER
+
+    assert "openrouter" in BACKENDS
+    assert default_asr_model("openrouter", "en") == CLOUD_ASR and default_asr_model("openrouter", "ko") == CLOUD_WHISPER
+    assert choose_asr_backend("en", platform="darwin", machine="arm64", has_mlx=True, wanted="openrouter") == "openrouter"
+    assert choose_asr_backend("en", platform="darwin", machine="arm64", has_mlx=True) == "mlx"  # never by itself
+    assert is_cached("openrouter", CLOUD_ASR, hf_cached=lambda repo: False)  # nothing to download
+
+    sr = 1000
+    y = np.ones(sr * 25, dtype="float32")
+    y[8000:8400] = 0  # the only pauses
+    y[17000:17400] = 0
+    plan = chunk_plan(y, sr, max_s=10, search_s=4)
+    assert plan[0][0] == 0 and plan[-1][1] == len(y) and all(a[1] == b[0] for a, b in zip(plan, plan[1:]))
+    assert all(b - a <= 10 * sr for a, b in plan)
+    assert 8000 <= plan[0][1] <= 8400 and 17000 <= plan[1][1] <= 17400  # cut in the pauses
+    assert chunk_plan(y[:9000], sr, max_s=10) == [(0, 9000)] and chunk_plan(y[:0], sr) == []
+
+    resp = {"words": [{"word": " Hi", "start": 0, "end": 0}, {"word": "all,", "start": 0.4, "end": 0.6},
+                      {"word": "", "start": 1, "end": 1}, {"word": "bad"}, {"word": "bye", "start": 3.0, "end": 3.0}]}
+    words = openrouter_words(resp, 10.0)
+    assert words == [{"w": "Hi", "start": 10.0, "end": 10.0}, {"w": "all,", "start": 10.4, "end": 10.6},
+                     {"w": "bye", "start": 13.0, "end": 13.0}]
+    # Parakeet in the cloud: zero-length words → a word lasts until the next one, a pause stays a pause
+    assert [w["end"] for w in close_word_ends(words)] == [10.4, 11.2, 13.08]
+    fine = [{"w": "a", "start": 0.0, "end": 0.3}, {"w": "b", "start": 0.5, "end": 0.9}, {"w": "c", "start": 1.0, "end": 1.4}]
+    assert close_word_ends([dict(w) for w in fine]) == fine  # real ends are left alone
+    assert close_word_ends([]) == []
+
+    # Whisper: silence and sign-off segments go, with the words inside them
+    resp = {"segments": [{"start": 0, "end": 2, "text": "Hello there.", "no_speech_prob": 0.1, "avg_logprob": -0.2},
+                         {"start": 2, "end": 4, "text": "Thanks for watching!", "no_speech_prob": 0.2, "avg_logprob": -0.3},
+                         {"start": 4, "end": 6, "text": "mm", "no_speech_prob": 0.9, "avg_logprob": -1.5}],
+            "words": [{"word": "Hello", "start": 0.1, "end": 0.5}, {"word": "there.", "start": 0.6, "end": 1.0},
+                      {"word": "Thanks", "start": 2.1, "end": 2.5}, {"word": "mm", "start": 4.5, "end": 4.8}]}
+    assert [w["w"] for w in openrouter_words(resp)] == ["Hello", "there."]
+    # an answer without word times: words spread over their segment
+    assert openrouter_words({"segments": [{"start": 1, "end": 3, "text": "one two"}]}) == [
+        {"w": "one", "start": 1.0, "end": 2.0}, {"w": "two", "start": 2.0, "end": 3.0}]
+
+
+def test_cloud_engine_caches_takes(tmp_path, monkeypatch):
+    import numpy as np
+    import pytest
+
+    from uadub import audio, openrouter
+    from uadub.tts import CloudEngine, clamp_speed, cloud_clip_key
+
+    assert cloud_clip_key("m", "v", 1.0, "текст") == cloud_clip_key("m", "v", 1.004, "текст")
+    assert len({cloud_clip_key("m", "v", 1.0, "текст"), cloud_clip_key("m", "v", 1.1, "текст"),
+                cloud_clip_key("m", "w", 1.0, "текст"), cloud_clip_key("n", "v", 1.0, "текст"),
+                cloud_clip_key("m", "v", 1.0, "те́кст")}) == 5
+    assert clamp_speed(1.7, (0.5, 1.5)) == 1.5 and clamp_speed(0.2, (0.5, 1.5)) == 0.5
+    assert clamp_speed(1.234, (0.5, 1.5)) == 1.23 and clamp_speed(1.2, None) == 1.0
+
+    asked = []
+
+    def speech(model, text, voice, *, speed=None, fmt="mp3", key=None):
+        asked.append((model, text, voice, speed, fmt, key))
+        return b"audio"
+
+    monkeypatch.setattr(openrouter, "need_key", lambda: "k")
+    monkeypatch.setattr(openrouter, "speech_model", lambda model: {"voices": ["Dmytro", "Oksana"], "formats": ["mp3", "wav"],
+                                                                   "speed": (0.5, 1.5)})
+    monkeypatch.setattr(openrouter, "speech", speech)
+    monkeypatch.setattr(audio, "decode_bytes", lambda data, sr: np.full(sr // 10, 0.25, dtype="float32"))
+    cache = tmp_path / "tts-cache"
+    eng = CloudEngine("tts", cache=cache)
+    assert eng.fmt == "wav" and eng.speed_range == (0.5, 1.5)  # lossless when the model offers it
+    eng.check_voice("Dmytro")
+    with pytest.raises(RuntimeError, match="Oksana"):
+        eng.check_voice("Nobody")
+    a = eng.synth("Приві́т", "Dmytro")
+    assert asked == [("tts", "Приві́т", "Dmytro", 1.0, "wav", "k")] and len(a) == eng.sr // 10
+    assert np.allclose(eng.synth("Приві́т", "Dmytro"), a, atol=1e-3) and len(asked) == 1  # from the cache
+    eng.synth("Приві́т", "Dmytro", 9.0)  # past the model's range: asked at its limit
+    assert asked[-1][3] == 1.5 and (eng.requests, eng.chars, eng.hits) == (2, 2 * len("Приві́т"), 0)
+    old = cache / "stale.flac"
+    old.write_bytes(b"x")
+
+    again = CloudEngine("tts", cache=cache)  # the next run: an unchanged line costs nothing
+    again.synth("Приві́т", "Dmytro")
+    again.synth("Нова репліка", "Dmytro")
+    assert (again.requests, again.hits) == (1, 1) and len(asked) == 3
+    assert again.prune() == 2 and not old.exists() and len(list(cache.iterdir())) == 2  # the 1.5× take and the stray file
+
+
+def test_cloud_fit_asks_for_a_second_take_only_when_needed():
+    import numpy as np
+
+    from uadub.stages import _cloud_fit
+
+    class Eng:
+        sr = 1000
+
+        def __init__(self, speed_range, natural_s):
+            self.speed_range, self.natural_s, self.asked = speed_range, natural_s, []
+
+        def synth(self, text, voice, speed=1.0):
+            self.asked.append(speed)
+            return np.full(int(self.natural_s / speed * self.sr), 0.5, dtype="float32")
+
+    text = "Сьогодні ми поговоримо про дубляж відео."
+    natural = syllables(text) / 6.0
+    eng = Eng((0.5, 1.5), natural)  # at the pace and inside the slot: one take
+    y = _cloud_fit(eng, text, "v", text, slot_s=5.0, max_speed=1.25, pace=6.0)
+    assert eng.asked == [1.0] and abs(len(y) / eng.sr - natural) < 0.01
+    eng = Eng((0.5, 1.5), 4.0)  # drawn out and too long: a faster take, never past the limit
+    y = _cloud_fit(eng, text, "v", text, slot_s=3.0, max_speed=1.25, pace=6.0)
+    assert len(eng.asked) == 2 and 1.0 < eng.asked[1] <= 1.35 and len(y) < 4.0 * eng.sr
+    eng = Eng((0.5, 1.1), 4.0)  # the model's own ceiling is lower
+    _cloud_fit(eng, text, "v", text, slot_s=3.0, max_speed=1.25, pace=6.0)
+    assert eng.asked[1] <= 1.1
+    eng = Eng(None, 4.0)  # a model without a speed setting keeps its take
+    _cloud_fit(eng, text, "v", text, slot_s=3.0, max_speed=1.25, pace=6.0)
+    assert eng.asked == [1.0]
+
+
+def test_cloud_cli_preset_warning_and_prefetch(tmp_path, monkeypatch):
+    from uadub.cli import cloud_parts, prefetch_plan
+    from uadub.config import CLOUD_ASR, CLOUD_LLM, Options
+
+    base = dict(input="a.mp4", output="a.uk.mp4", workdir=str(tmp_path))
+    local = Options(voice="st", llm="mlx-community/gemma", asr_backend="mlx", **base)
+    assert cloud_parts(local) == []  # nothing leaves the machine by default
+    cloud = Options(voice="openrouter", llm=f"openrouter:{CLOUD_LLM}", asr_backend="openrouter", asr_model=CLOUD_ASR, **base)
+    parts = cloud_parts(cloud)
+    assert len(parts) == 3 and "звук" in parts[0] and "переклад" in parts[1] and "озвучення" in parts[2]
+    assert len(cloud_parts(Options(voice="openrouter", llm="mlx-community/gemma", asr_backend="mlx", **base))) == 1
+    assert len(cloud_parts(Options(voice="st", llm=f"openrouter:{CLOUD_LLM}", asr_backend="mlx", **base))) == 1
+    text_only = Options(voice="openrouter", llm=f"openrouter:{CLOUD_LLM}", asr_backend="openrouter", only="translation", **base)
+    assert len(cloud_parts(text_only)) == 2  # no voice in a text-only run
+    with_subs = Options(voice="st", llm="mlx-community/gemma", asr_backend="openrouter", subs="a.srt", **base)
+    assert cloud_parts(with_subs) == []  # ready subtitles: nothing to recognise
+    # an apply in the editor: recognition and translation are done, only the voice is named
+    state = {s: cloud.fingerprint(s) for s in ("extract", "separate", "asr", "translate", "tts", "mix", "mux")}
+    assert cloud_parts(cloud, state) == [parts[2]]
+    assert cloud_parts(cloud, state, redo="translate") == parts[1:]
+    assert cloud_parts(cloud, {}) == parts
+
+    plan = prefetch_plan(cloud, all_engines=False)
+    assert plan == {"hf_repos": [], "onnx_models": [], "ct2_models": [], "ollama_models": []}  # nothing to download
+
+
+def test_pitch_without_librosa():
+    import numpy as np
+
+    from uadub.stages import FEMALE_F0, _pitch_autocorr
+
+    sr = 16000
+    t = np.arange(sr * 2) / sr
+    for f in (90, 120, 180, 230, 310):  # a voice-like tone: the fundamental and three overtones
+        tone = sum(np.sin(2 * np.pi * f * k * t) / k for k in (1, 2, 3, 4)).astype("float32")
+        assert abs(_pitch_autocorr(tone, sr) - f) < 0.02 * f
+    assert _pitch_autocorr(np.zeros(sr, dtype="float32"), sr) is None
+    assert _pitch_autocorr(np.random.default_rng(0).normal(size=sr).astype("float32"), sr) is None  # nothing periodic
+    assert _pitch_autocorr(np.zeros(100, dtype="float32"), sr) is None
+    assert 120 < FEMALE_F0 < 180

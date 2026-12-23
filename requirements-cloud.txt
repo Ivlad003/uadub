@@ -1,0 +1,15 @@
+# Packages for the cloud mode alone (`uadub --cloud`, `uadub --web`): no PyTorch, no local models.
+# Install (see README, "Cloud mode"):
+#   uv venv --python 3.12
+#   uv pip install --no-deps -e .
+#   uv pip install -r requirements-cloud.txt
+numpy>=2.0
+soundfile>=0.13
+soxr>=0.5
+pyloudnorm>=0.1.1
+pedalboard>=0.9.20
+num2words>=0.5.14
+tqdm>=4.66
+# the browser editor
+starlette>=0.40
+uvicorn>=0.30

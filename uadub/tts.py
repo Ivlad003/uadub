@@ -6,6 +6,8 @@
 * St2Engine     — patriotyk StyleTTS2-ukrainian (MIT): 31 native Ukrainian voices, every word
                   stressed from the dictionary (+ context, + our homograph/user marks) via IPA.
                   No cloning.
+* CloudEngine   — a speech model on openrouter.ai (opt-in, NOT offline; ADR-040): stress as
+                  combining acutes in the text, pace through the model's `speed`.
 """
 
 from __future__ import annotations
@@ -183,6 +185,104 @@ class St2Engine:
         return np.concatenate(wavs) if wavs else np.zeros(0, dtype=np.float32)
 
 
+def cloud_clip_key(model: str, voice: str | None, speed: float, text: str) -> str:
+    """Name of a cached take: everything that decides how a cloud voice says a line."""
+    import hashlib
+    import json
+
+    return hashlib.sha1(json.dumps([model, voice, round(float(speed), 2), text], ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def clamp_speed(speed: float, speed_range: tuple[float, float] | None) -> float:
+    """The speed a cloud model can take: inside its range, two decimals; 1.0 when it has no such setting."""
+    if speed_range is None:
+        return 1.0
+    return round(min(max(float(speed), speed_range[0]), speed_range[1]), 2)
+
+
+def load_stressifier():
+    """The dictionary with its Stanza tagger that stresses every word, or None when it is not installed."""
+    try:
+        import logging
+
+        logging.getLogger("stanza").setLevel(logging.ERROR)
+        from ukrainian_word_stress import Stressifier, StressSymbol
+
+        return Stressifier(stress_symbol=StressSymbol.CombiningAcuteAccent)
+    except Exception:
+        return None
+
+
+class CloudEngine:
+    """A speech model on openrouter.ai; by default Inworld TTS-2 with its Ukrainian voices (ADR-040).
+
+    NOT offline: the Ukrainian text of every line goes to the cloud and is billed to the user's key.
+    Stress comes as combining acutes in the text, the pace through `speed` where the model has one.
+    Every take is kept in `cache`, so a line that did not change is neither requested nor paid for
+    again, and sounds the same after the next run."""
+
+    controls_duration = True  # via `speed`
+    sr = 24000
+
+    def __init__(self, model: str, cache: Path | None = None):
+        import threading
+
+        from . import openrouter
+
+        self.model, self.cache = model, cache
+        self.key = openrouter.need_key()
+        info = openrouter.speech_model(model)
+        self.voices: list[str] = info["voices"]
+        self.speed_range = info["speed"]
+        self.fmt = next((f for f in ("wav", "flac", "mp3", "opus") if f in info["formats"]), "mp3")
+        self.requests = self.chars = self.hits = 0
+        self.used: set[str] = set()
+        self._lock = threading.Lock()
+        if cache is not None:
+            cache.mkdir(parents=True, exist_ok=True)
+
+    def check_voice(self, voice: str) -> None:
+        if self.voices and voice not in self.voices:
+            some = ", ".join(self.voices[:12]) + (" …" if len(self.voices) > 12 else "")
+            raise RuntimeError(f"У моделі {self.model} немає голосу «{voice}». Є: {some}")
+
+    def synth(self, text: str, voice: str, speed: float = 1.0) -> np.ndarray:
+        import soundfile as sf
+
+        from . import audio as A
+        from . import openrouter
+
+        speed = clamp_speed(speed, self.speed_range)
+        name = cloud_clip_key(self.model, voice, speed, text) + ".flac"
+        with self._lock:
+            again = name in self.used  # asked for twice in one run (the take, then the fitting): not a saving
+            self.used.add(name)
+        f = self.cache / name if self.cache is not None else None
+        if f is not None and f.exists():
+            with self._lock:
+                self.hits += not again
+            return sf.read(str(f), dtype="float32")[0]
+        data = openrouter.speech(self.model, text, voice, speed=speed, fmt=self.fmt, key=self.key)
+        y = A.decode_bytes(data, self.sr)
+        with self._lock:
+            self.requests += 1
+            self.chars += len(text)
+        if f is not None:
+            tmp = f.with_name(f.name + ".part")
+            sf.write(str(tmp), np.clip(y, -1.0, 1.0), self.sr, format="FLAC", subtype="PCM_16")
+            tmp.replace(f)
+        return y
+
+    def prune(self) -> int:
+        """Drop cached takes the last run did not use; returns how many."""
+        if self.cache is None:
+            return 0
+        old = [p for p in self.cache.iterdir() if p.name not in self.used]
+        for p in old:
+            p.unlink(missing_ok=True)
+        return len(old)
+
+
 _STRESS_VOWEL = "аеєиіїоуюяАЕЄИІЇОУЮЯ"
 
 
@@ -328,6 +428,15 @@ def parse_voice(voice: str) -> tuple[str, str | None]:
         return "design", voice.split(":", 1)[1].strip() or "male, middle-aged"
     if voice == "duo":  # two OmniVoice voices, chosen per line by the speaker's pitch
         return "duo", None
+    if voice == "openrouter" or voice.startswith("openrouter:"):  # a cloud voice: «model@voice»
+        from .config import cloud_voice
+
+        return "cloud", "@".join(cloud_voice(voice[11:]))
+    if voice == "duo:openrouter" or voice.startswith("duo:openrouter:"):
+        from .config import CLOUD_DEFAULT_FEMALE, CLOUD_DEFAULT_MALE, cloud_voice
+
+        pair = voice[15:].split(",") if voice.startswith("duo:openrouter:") else [CLOUD_DEFAULT_MALE, CLOUD_DEFAULT_FEMALE]
+        return "cloud_duo", ",".join("@".join(cloud_voice(v)) for v in (pair + pair)[:2])
     if voice == "st" or voice.startswith("st:"):  # StyleTTS2: correct stress, no cloning
         from .config import ST_DEFAULT_MALE
 

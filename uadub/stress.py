@@ -373,6 +373,71 @@ def _describe(tags: list[str]) -> str:
     return " ".join(p for p in parts if p)
 
 
+def plus_form(word: str, idx: int) -> str:
+    """«замок», 1 → «зам+ок»: `+` before the vowel number `idx`; the word itself when it has no such vowel."""
+    v = 0
+    for i, ch in enumerate(word):
+        if ch.lower() in VOWELS:
+            if v == idx:
+                return word[:i] + "+" + word[i:]
+            v += 1
+    return word
+
+
+_DICTIONARY: list = []  # [(trie, parse_value) | None] once loaded
+
+
+def _dictionary():
+    """The stress dictionary and its value parser, read from the package data without loading
+    Stanza (a long-running server asks for many words). None when it is not installed."""
+    if not _DICTIONARY:
+        try:
+            import importlib.resources as res
+
+            import marisa_trie
+            from ukrainian_word_stress.stressify_ import _parse_dictionary_value
+
+            trie = marisa_trie.BytesTrie()
+            trie.load(str(res.files("ukrainian_word_stress").joinpath("data/stress.trie")))
+            _DICTIONARY.append((trie, _parse_dictionary_value))
+        except Exception:
+            _DICTIONARY.append(None)
+    return _DICTIONARY[0]
+
+
+def variants(word: str, work: Path | None = None, *, dictionary=None) -> dict:
+    """Stress options of one word form as data: the user's entry and the dictionary's readings.
+
+    dictionary: (trie, parse_value) of ukrainian-word-stress; read from the package when None.
+    Returns {"word", "own": «зам+ок» | None, "installed": bool, "forms": [{"form", "proper",
+    "both_ok", "variants": [{"marked": «з+амок», "notes": ["іменник ч. р. одн. наз.", …]}]}]}.
+    `proper` marks the capitalised form (a proper noun); `both_ok` a reading with two allowed stresses."""
+    w = word.strip().replace("’", "'").replace("ʼ", "'").replace("+", "").replace(ACUTE, "")
+    own = load_dict(default_dict_paths(None, work))
+    mine = plus_form(w, own[w.lower()]) if w.lower() in own else w
+    out: dict = {"word": w, "own": mine if "+" in mine else None, "installed": True, "forms": []}
+    dictionary = dictionary or _dictionary()
+    if dictionary is None:
+        out["installed"] = False
+        return out
+    trie, parse_value = dictionary
+    for form in dict.fromkeys((w.lower(), w)):
+        if form not in trie:
+            continue
+        by_variant: dict[str, list[str]] = {}
+        entries = parse_value(trie[form][0])
+        both_ok = all(len(acc) > 1 for _, acc in entries)  # one reading with two stresses: по́милка / поми́лка
+        for tags, acc in entries:
+            for a in acc:  # several offsets = both stresses are allowed (по́милка / поми́лка)
+                desc = _describe(tags) if tags else "усі форми"
+                lst = by_variant.setdefault(_plus_at(form, a), [])
+                if desc not in lst:
+                    lst.append(desc)
+        out["forms"].append({"form": form, "proper": form != w.lower(), "both_ok": both_ok,
+                             "variants": [{"marked": k, "notes": v} for k, v in by_variant.items()]})
+    return out
+
+
 def lookup(word: str, work: Path | None = None) -> str:
     """Human-readable stress options of one word form: dictionary readings + your stress.txt."""
     from ukrainian_word_stress import Stressifier
@@ -381,37 +446,46 @@ def lookup(word: str, work: Path | None = None) -> str:
     from .tts import quiet_stress_logs
 
     quiet_stress_logs()
-    w = word.strip().replace("’", "'").replace("ʼ", "'").replace("+", "").replace(ACUTE, "")
-    lines = [w]
-    own = load_dict(default_dict_paths(None, work))
-    if w.lower() in own:
-        idx, v = own[w.lower()], 0
-        for i, ch in enumerate(w):
-            if ch.lower() in VOWELS:
-                if v == idx:
-                    lines.append(f"  {w[:i]}+{w[i:]} — ваш stress.txt (має перевагу над словником)")
-                v += 1
-    trie = Stressifier().dict
-    found = False
-    for form in dict.fromkeys((w.lower(), w)):
-        if form not in trie:
-            continue
-        found = True
-        by_variant: dict[str, list[str]] = {}
-        entries = _parse_dictionary_value(trie[form][0])
-        both_ok = all(len(acc) > 1 for _, acc in entries)  # one reading with two stresses: по́милка / поми́лка
-        for tags, acc in entries:
-            for a in acc:  # several offsets = both stresses are allowed (по́милка / поми́лка)
-                desc = _describe(tags) if tags else "усі форми"
-                lst = by_variant.setdefault(_plus_at(form, a), [])
-                if desc not in lst:
-                    lst.append(desc)
-        note = " (з великої літери: власна назва)" if form != w.lower() else ""
-        for variant, descs in by_variant.items():
-            lines.append(f"  {variant} — {'; '.join(descs)}{note}")
-        if len(by_variant) > 1 and form == w.lower():
-            lines.append("  → обидва наголоси допустимі нормою, нічого не виправляй" if both_ok else
+    info = variants(word, work, dictionary=(Stressifier().dict, _parse_dictionary_value))
+    lines = [info["word"]]
+    if info["own"]:
+        lines.append(f"  {info['own']} — ваш stress.txt (має перевагу над словником)")
+    for f in info["forms"]:
+        note = " (з великої літери: власна назва)" if f["proper"] else ""
+        for v in f["variants"]:
+            lines.append(f"  {v['marked']} — {'; '.join(v['notes'])}{note}")
+        if len(f["variants"]) > 1 and not f["proper"]:
+            lines.append("  → обидва наголоси допустимі нормою, нічого не виправляй" if f["both_ok"] else
                          "  → кілька варіантів: обери за змістом і граматикою речення")
-    if not found:
+    if not info["forms"]:
         lines.append("  немає в словнику — синтезатор вгадуватиме; постав наголос сам (за орфоепічним словником)")
     return "\n".join(lines)
+
+
+def set_entry(path: Path, marked: str) -> str:
+    """Put one word («зам+ок» or «замо́к») into a stress dictionary file and return the stored form.
+
+    An earlier entry of the same word is replaced; comments and other entries stay. Raises
+    ValueError when the text is not one Ukrainian word with a stress mark on a vowel."""
+    token = marked.strip()
+    parsed = parse_marked(token) if _WORD.fullmatch(token) else None
+    if not parsed or _vowel_count(parsed[0]) <= parsed[1]:
+        raise ValueError(marked)
+    word, entry = parsed[0], plus_form(*parsed)
+    path = Path(path)
+    kept = []
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        body, sep, comment = line.partition("#")
+        tokens = body.split("=", 1)[-1].split()
+        if not any((p := parse_marked(t)) and p[0] == word for t in tokens):
+            kept.append(line)
+            continue
+        rest = [t for t in tokens if not ((p := parse_marked(t)) and p[0] == word)]
+        if rest and "=" not in body:  # several words on one line: only this one goes
+            kept.append(" ".join(rest) + (f"  #{comment}" if sep else ""))
+    kept.append(entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return entry

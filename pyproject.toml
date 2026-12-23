@@ -30,7 +30,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx>=0.27"]  # httpx: the test client of the web editor's server
+# The local web editor (`uadub --web`): a small ASGI server; the page itself has no third-party code.
+web = ["starlette>=0.40", "uvicorn>=0.30"]
 # Apple Silicon: the MLX stack above is enough; audio-separator runs on PyTorch MPS.
 mac = ["audio-separator[cpu]>=0.45.0"]
 # Linux / Windows with NVIDIA: Parakeet via ONNX Runtime CUDA, Whisper via CTranslate2, separation on CUDA.

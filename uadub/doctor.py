@@ -60,6 +60,9 @@ def collect(*, platform: str = sys.platform, machine: str | None = None, lang: s
                 info["ollama_models"] = [m["name"] for m in json.loads(r.read()).get("models", [])]
         except Exception:
             info["ollama_up"], info["ollama_models"] = False, []
+    from .openrouter import find_key
+
+    info["openrouter_key"] = bool(find_key())
     try:
         info["cache_gb"] = round(sum(p.stat().st_size for p in Path(CACHE_DIR).rglob("*") if p.is_file()) / 1e9, 1)
     except Exception:
@@ -103,6 +106,9 @@ def render(info: dict) -> tuple[str, bool]:
         problems.append("немає ffmpeg: winget install ffmpeg (Windows) · sudo apt install ffmpeg (Linux) · brew install ffmpeg (macOS)")
     if info.get("cache_dir"):
         lines.append(f"Кеш моделей: {info['cache_dir']} ({info.get('cache_gb', 0)} ГБ)")
+    if "openrouter_key" in info:
+        lines.append("Хмарний режим (--cloud, OpenRouter): " + ("ключ знайдено" if info["openrouter_key"]
+                     else "ключа немає (потрібен лише для --cloud: змінна OPENROUTER_API_KEY)"))
     if problems:
         lines.append("\nЩо виправити:")
         lines += [f"  ! {p}" for p in problems]
